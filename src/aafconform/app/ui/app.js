@@ -270,12 +270,14 @@ function fileCard(kind, extra) {
     </div></section>`;
 }
 
-/* Consecutive built tracks read as one row: "A3–A8". */
+/* Consecutive built tracks read as one row: "A3–A8". So do the music, SFX
+   and effects tracks taken over as they are. */
 function groupedPlan(tracks) {
   const rows = [];
+  const joins = (a, b) => a.mode === b.mode && (a.mode === "build" || (a.mode === "keep" && !a.source === !b.source));
   for (const t of tracks) {
     const last = rows[rows.length - 1];
-    if (t.mode === "build" && last && last.mode === "build" && last.flagged === 0 && t.flagged === 0) {
+    if (last && joins(last, t) && last.flagged === 0 && t.flagged === 0) {
       last.group.push(t);
       continue;
     }
@@ -290,14 +292,22 @@ function whatHappens(t, p) {
   const effects = p.effects.filter((e) => e.track === t.label).length;
   if (t.mode === "build") {
     const pin = esc(p.pin.replace(/'/g, ""));
-    const diss = t.dissolves ? ` ${plural(t.dissolves, "dissolve")} copied; gain and pan are not.` : "";
+    const diss = t.dissolves ? ` ${plural(t.dissolves, "dissolve")} copied; gain is not.` : "";
     const many = t.group.length > 1 ? " Each on its own channel of the multigroup." : "";
-    return `Built on ${pin}'s edits, so L and J cuts stay.${diss}${many}${warn}`;
+    return `Built on ${pin}'s edits, so L and J cuts stay. Mute and pan as in the master layout.${diss}${many}${warn}`;
   }
   if (t.mode === "extra") return "Not in the master layout, so carried over unchanged after its tracks.";
-  const base = t.kind === "picture" ? "Kept as cut, every camera angle as chosen." : "Kept as you left it, gain and dissolves included.";
+  if (t.mode === "keep") {
+    if (!t.source) return "In the master layout but not in the pull, so left empty.";
+    return `No multigroup audio in the master layout: the pull's ${t.group.length > 1 ? "tracks" : "track"} of the same name, unchanged.${warn}`;
+  }
   const fx = effects ? ` ${plural(effects, "effect")} kept.` : "";
-  return `${base}${ok(t.corrected, plural(t.corrected, "clip") + " used outside the multigroup swapped back in.")}${fx}${warn}`;
+  if (t.kind === "picture") {
+    const swapped = ok(t.corrected, plural(t.corrected, "clip") + " used outside the multigroup swapped back in, on the same camera.");
+    return `Kept as cut, every camera angle as chosen.${swapped}${fx}${warn}`;
+  }
+  const fixed = ok(t.corrected, plural(t.corrected, "event") + " corrected.");
+  return `Your edits, gain and dissolves kept. Channel, mute and pan as in the master layout.${fixed}${fx}${warn}`;
 }
 
 // The conformed sequence is named after the file (conform.py), with .aaf added
@@ -329,14 +339,17 @@ function renderCheck() {
     const g = t.group;
     const label = g.length > 1 ? `${g[0].label}–${g[g.length - 1].label}` : t.label;
     const name = g.length > 1 ? g.map((x) => x.name || "–").join(", ") : t.name || (t.kind === "picture" ? "Picture" : "–");
-    const modeLabel = { repair: "Kept", build: "Built", extra: "Carried" }[t.mode];
-    const count = t.kept + t.built + t.corrected + t.other + t.flagged;
+    const modeLabel = { repair: "Kept", build: "Built", extra: "Carried", keep: t.source ? "As is" : "Empty" }[t.mode];
+    const events = (x) => x.kept + x.built + x.corrected + x.other + x.flagged;
+    // Built tracks share the pin's edits; tracks taken as they are differ.
+    const each = g.length > 1 && t.mode === "build";
+    const count = each ? events(t) : g.reduce((n, x) => n + events(x), 0);
     return `<div class="plan">
       <span class="out" style="color:${t.kind === "picture" ? "var(--sand)" : "var(--fg)"}">${esc(label)}</span>
       <span class="tname">${esc(name)}</span>
       <span><span class="mode m-${t.mode}">${modeLabel}</span></span>
       <span class="what">${whatHappens(t, p)}</span>
-      <span class="num">${count}${g.length > 1 ? " each" : ""}</span></div>`;
+      <span class="num">${count}${each ? " each" : ""}</span></div>`;
   });
   if (p.dropped.length) {
     rows.push(`<div class="plan" style="min-height:42px"><span></span><span class="mono" style="font-size:11px;color:var(--subtle)">Left out</span><span></span>
@@ -480,18 +493,29 @@ function renderReport() {
       return `<div class="lane">${items}</div>`;
     })
     .join("");
-  const pinEvents = r.events
+  // Markers over the lanes for what to look at: events needing attention
+  // first, then corrections, never overlapping (each is about 30px wide, so
+  // 4.5% apart fits the narrowest window).
+  const marks = r.events
     .map((e, i) => ({ e, i }))
     .filter(({ e }) => e.status === "flagged" || e.status === "corrected")
-    .slice(0, 24);
-  const pins = pinEvents
     .map(({ e, i }) => {
       const lane = r.lanes.find((l) => l.label === e.track);
       const item = lane && lane.items.find(([s]) => tc(start + s, fps, drop) === e.record_in);
-      if (!item) return "";
-      const left = ((item[0] + item[1] / 2) / len) * 100;
-      return `<button type="button" class="pin" data-sel="${i}" style="left:${left}%;background:${STATUS[e.status].lane}" aria-label="${esc(e.track + " at " + e.record_in + ", " + STATUS[e.status].label)}">${esc(e.track)}</button>`;
+      return item ? { e, i, left: ((item[0] + item[1] / 2) / len) * 100 } : null;
     })
+    .filter(Boolean);
+  const placed = [];
+  for (const status of ["flagged", "corrected"]) {
+    for (const m of marks.filter((x) => x.e.status === status)) {
+      if (placed.length < 24 && placed.every((p) => Math.abs(p.left - m.left) >= 4.5)) placed.push(m);
+    }
+  }
+  const pins = placed
+    .map(
+      ({ e, i, left }) =>
+        `<button type="button" class="pin" data-sel="${i}" style="left:${left}%;background:${STATUS[e.status].lane}" aria-label="${esc(e.track + " at " + e.record_in + ", " + STATUS[e.status].label)}">${esc(e.track)}</button>`,
+    )
     .join("");
   const tickHtml = ticks(len, fps, start, drop)
     .map((t) => `<span style="left:${t.left}%">${t.label}</span>`)

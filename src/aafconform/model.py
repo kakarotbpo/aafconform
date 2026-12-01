@@ -19,6 +19,10 @@ class Mapping:
 
     selected: int  # slot id of the channel inside the group composition
     alternates: tuple[int, ...] = ()
+    # Avid "clip muted" (disabled): the event plays silence, the channel stays
+    # in place underneath. Part of the layout: master layouts mute the isos of
+    # contributors who aren't in a scene.
+    muted: bool = False
 
 
 @dataclass(frozen=True)
@@ -105,13 +109,16 @@ class CutItem:
     effects: tuple[str, ...] = ()
     # a wrapper changes timing (speed change, timewarp): never conform this
     timing_change: bool = False
+    # an effect on the event has keyframes, so it can't be split in two
+    keyframed: bool = False
+    muted: bool = False  # Avid clip mute (GROUP and OTHER)
     # TRANSITION only
     cutpoint: int | None = None
 
 
 @dataclass(frozen=True)
 class CutTrack:
-    index: int  # 0-based position among the sequence's sound tracks
+    index: int  # 0-based position among the sequence's sound (or picture) tracks
     name: str
     items: tuple[CutItem, ...]
     length: int
@@ -148,6 +155,9 @@ class Mode(str, Enum):
     REPAIR = "repair"  # the cut already has this track: keep it, fix bad events
     BUILD = "build"  # the cut lacks this track: build it on the pin's edits
     EXTRA = "extra"  # a cut track the layout doesn't have: carried over as is
+    # A layout track without multigroup audio (music, SFX, effects): the cut's
+    # track of the same name as it is, or an empty track when there is none.
+    KEEP = "keep"
 
 
 @dataclass(frozen=True)
@@ -160,6 +170,9 @@ class OutItem:
     group: str | None = None
     src_start: int | None = None
     channel: int | None = None
+    muted: bool = False
+    # where this event's stretch sits on the reference track (for its pan)
+    ref_record: int | None = None
     note: str = ""
 
 

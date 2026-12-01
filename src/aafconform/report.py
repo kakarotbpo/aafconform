@@ -40,12 +40,19 @@ class Row:
     group: str
     group_pos: int | None
     channel: int | None
+    muted: bool
     note: str
 
 
 def labelled(plan: Plan):
-    """(label, track) for picture then audio output tracks."""
+    """(label, track) for picture then audio output tracks.
+
+    Empty video tracks are left out: Media Composer exports every video track
+    of the sequence, and the editor's are often V1 and a row of empty ones.
+    """
     for n, t in enumerate(plan.picture, start=1):
+        if all(i.status is Status.FILLER for i in t.items):
+            continue
         yield f"V{n}", t
     for n, t in enumerate(plan.tracks, start=1):
         yield f"A{n}", t
@@ -69,6 +76,7 @@ def rows(plan: Plan, ref: Reference, tc_start: int, fps: int, drop: bool) -> lis
                     group=group_name(ref, i.group) if i.group else "",
                     group_pos=i.src_start,
                     channel=i.channel,
+                    muted=i.muted,
                     note=i.note,
                 )
             )
@@ -118,6 +126,7 @@ def _track_line(label: str, cut: Cut, t) -> str:
         Mode.REPAIR: f"kept from cut {src}",
         Mode.BUILD: f"built on {src} edits",
         Mode.EXTRA: f"carried over from cut {src}",
+        Mode.KEEP: f"as cut {src}" if src else "empty: not in the cut",
     }[t.mode]
     name = t.name or "-"
     return f"  {label:<4} {name[:16]:<16} {how:<30} {', '.join(parts) or 'empty'}"

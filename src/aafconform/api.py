@@ -78,7 +78,7 @@ def _describe(path: Path, sequence: str | None) -> dict:
             "start": report.timecode(tc_start, fps, drop),
             "duration": report.timecode(length, fps, drop),
             "frames": length,
-            "picture": [_track_info(t) for t in cut.picture],
+            "picture": [_track_info(t) for t in cut.picture if not t.is_empty],
             "sound": [_track_info(t) for t in cut.tracks],
             "groups": [groups.get(g, g[-8:]) for g in used],
         }

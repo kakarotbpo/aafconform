@@ -65,6 +65,29 @@ def picture_slots(comp) -> list:
     return [s for s in comp.slots if s.media_kind == "Picture"]
 
 
+def picture_tracks(comp) -> list[tuple[object, int | None]]:
+    """Video tracks in order, as (slot, scope index or None).
+
+    With more than one video track, Media Composer exports them all as one
+    slot holding a NestedScope: one scope per track, V1 first. An empty track
+    is a ScopeReference (it shows the track below).
+    """
+    out = []
+    for s in picture_slots(comp):
+        if cls(s.segment) == "NestedScope":
+            out.extend((s, n) for n in range(len(s.segment["Slots"].value)))
+        else:
+            out.append((s, None))
+    return out
+
+
+def picture_segment(slot, scope: int | None):
+    """The segment of one video track (see picture_tracks)."""
+    if scope is None:
+        return track_sequence(slot)[0]
+    return slot.segment["Slots"].value[scope]
+
+
 def edit_rate(comp) -> Fraction:
     rates = {Fraction(s.edit_rate) for s in comp.slots if s.media_kind in ("Sound", "Picture")}
     if len(rates) != 1:
@@ -93,6 +116,43 @@ def components(seq):
             continue
         yield i, c, pos
         pos += c.length
+
+
+DISABLED = "_DISABLE_CLIP_FLAG"
+
+
+def muted_clip(node):
+    """The clip under an Avid clip mute, or None when `node` is not muted.
+
+    Media Composer exports a muted (disabled) clip as a Selector flagged
+    _DISABLE_CLIP_FLAG that plays filler, with the real clip, or the real
+    group Selector, as its only alternate.
+    """
+    if cls(node) != "Selector" or not attributes(node, "ComponentAttributeList").get(DISABLED):
+        return None
+    if cls(node["Selected"].value) != "Filler":
+        return None
+    alternates = list(node["Alternates"].value or []) if "Alternates" in node.keys() else []
+    return alternates[0] if len(alternates) == 1 else None
+
+
+def keyframed(comp) -> bool:
+    """Whether an effect wrapped around the clip has keyframes (VaryingValue)."""
+    while True:
+        kind = cls(comp)
+        if kind == "OperationGroup":
+            op = comp.operation
+            if op is None or op.name not in CLIP_WRAPPERS:
+                if any(cls(p) == "VaryingValue" for p in comp.parameters):
+                    return True
+            inputs = list(comp.segments)
+            if len(inputs) != 1:
+                return False
+            comp = inputs[0]
+        elif kind == "Sequence" and len(comp.components) == 1:
+            comp = comp.components[0]
+        else:
+            return False
 
 
 def unwrap(comp):
@@ -165,7 +225,19 @@ def selector_clip(node):
 
 
 def selector_info(sel):
-    """(group, src_start, mapping) for a Selector into a group, else None."""
+    """(group, src_start, mapping) for a Selector into a group, else None.
+
+    A muted group event (see muted_clip) has the same mapping, marked muted.
+    """
+    muted = muted_clip(sel)
+    if muted is not None:
+        if cls(muted) != "Selector":
+            return None
+        info = selector_info(muted)
+        if info is None or info[2].muted:
+            return None
+        group, src, mapping = info
+        return group, src, Mapping(mapping.selected, mapping.alternates, True)
     selected = sel["Selected"].value
     alternates = list(sel["Alternates"].value or []) if "Alternates" in sel.keys() else []
     clips = [selector_clip(c) for c in (selected, *alternates)]
@@ -196,7 +268,8 @@ def segment_at(seg, pos):
                 return None, 0
             seg, pos = hit
         elif kind == "Selector":
-            seg = seg["Selected"].value
+            muted = muted_clip(seg)
+            seg = seg["Selected"].value if muted is None else muted
         elif kind == "OperationGroup":
             inputs = list(seg.segments)
             if not inputs or inputs[0].length != seg.length:
@@ -248,14 +321,17 @@ def _item(index, comp, start, rate, names) -> CutItem:
         return CutItem(
             index, Kind.TRANSITION, start, comp.length, label="dissolve", cutpoint=comp.cutpoint
         )
-    if kind == "Filler":
+    if kind in ("Filler", "ScopeReference"):  # nothing, or the video track below
         return CutItem(index, Kind.FILLER, start, comp.length)
     inner, effects, timing = unwrap(comp)
+    common = dict(effects=effects, timing_change=timing, keyframed=keyframed(comp))
     if cls(inner) == "Selector":
         info = selector_info(inner)
         if info is not None:
             group, src, mapping = info
-            mat = resolve_material(selector_clip(inner["Selected"].value), 0, rate)
+            live = muted_clip(inner)
+            live = inner if live is None else live
+            mat = resolve_material(selector_clip(live["Selected"].value), 0, rate)
             return CutItem(
                 index,
                 Kind.GROUP,
@@ -265,11 +341,13 @@ def _item(index, comp, start, rate, names) -> CutItem:
                 group=group,
                 src_start=src,
                 selected=mapping.selected,
+                muted=mapping.muted,
                 material=mat,
-                effects=effects,
-                timing_change=timing,
+                **common,
             )
-        inner = inner["Selected"].value
+        muted = muted_clip(inner)
+        common["muted"] = muted is not None
+        inner, _, _ = unwrap(muted if muted is not None else inner["Selected"].value)
     if cls(inner) == "SourceClip":
         mob = _clip_target(inner)
         name = mob.name if mob is not None else "end of chain"
@@ -280,41 +358,33 @@ def _item(index, comp, start, rate, names) -> CutItem:
             comp.length,
             label=f"clip '{name}'",
             material=resolve_material(inner, 0, rate),
-            effects=effects,
-            timing_change=timing,
+            **common,
         )
-    return CutItem(
-        index,
-        Kind.OTHER,
-        start,
-        comp.length,
-        label=cls(inner),
-        effects=effects,
-        timing_change=timing,
-    )
+    return CutItem(index, Kind.OTHER, start, comp.length, label=cls(inner), **common)
 
 
-def _slot_items(slot, rate, names) -> tuple[tuple[CutItem, ...], tuple[str, ...]]:
-    seg, effects = track_sequence(slot)
+def _items(seg, rate, names) -> tuple[CutItem, ...]:
     if cls(seg) != "Sequence":
-        return (_item(0, seg, 0, rate, names),), effects
-    items = tuple(_item(i, c, start, rate, names) for i, c, start in components(seg))
-    return items, effects
+        return (_item(0, seg, 0, rate, names),)
+    return tuple(_item(i, c, start, rate, names) for i, c, start in components(seg))
 
 
 def read_cut(comp) -> Cut:
     rate = edit_rate(comp)
     names = group_names(comp.root)
-    out = {}
-    for kind, slots in (("sound", sound_slots(comp)), ("picture", picture_slots(comp))):
-        tracks = []
-        for n, slot in enumerate(slots):
-            items, effects = _slot_items(slot, rate, names)
-            tracks.append(
-                CutTrack(n, slot.name or "", items, slot.segment.length, effects, kind=kind)
-            )
-        out[kind] = tuple(tracks)
-    return Cut(out["sound"], picture=out["picture"])
+    sound = []
+    for n, slot in enumerate(sound_slots(comp)):
+        seg, effects = track_sequence(slot)
+        items = _items(seg, rate, names)
+        sound.append(CutTrack(n, slot.name or "", items, slot.segment.length, effects))
+    picture = []
+    for n, (slot, scope) in enumerate(picture_tracks(comp)):
+        seg = picture_segment(slot, scope)
+        effects = track_sequence(slot)[1] if scope is None else ()
+        name = (slot.name or "") if scope is None else ""
+        items = _items(seg, rate, names)
+        picture.append(CutTrack(n, name, items, seg.length, effects, kind="picture"))
+    return Cut(tuple(sound), picture=tuple(picture))
 
 
 def group_names(f) -> dict[str, str]:
@@ -364,19 +434,25 @@ def read_reference(f, comp) -> tuple[Reference, dict[int, object]]:
     rate = edit_rate(comp)
     selectors: dict[int, object] = {}
     channels: dict[str, set[int]] = {}
-    sound = _ref_tracks(sound_slots(comp), selectors, channels)
-    picture = _ref_tracks(picture_slots(comp), selectors, channels)
+    sound = _ref_tracks(
+        [(s.name, track_sequence(s)[0]) for s in sound_slots(comp)], selectors, channels
+    )
+    picture = _ref_tracks(
+        [(s.name if n is None else "", picture_segment(s, n)) for s, n in picture_tracks(comp)],
+        selectors,
+        channels,
+    )
     groups = {s.group for t in (*sound, *picture) for s in t.segments}
     ranges = _channel_ranges(f, groups, channels, rate)
     names = group_names(f)
     return Reference(sound, tuple(ranges), names, picture=picture), selectors
 
 
-def _ref_tracks(slots, selectors, channels) -> tuple[RefTrack, ...]:
+def _ref_tracks(tracks_in, selectors, channels) -> tuple[RefTrack, ...]:
+    """`tracks_in`: (name, segment) per track."""
     tracks = []
-    for n, slot in enumerate(slots):
+    for n, (name, seg) in enumerate(tracks_in):
         segs = []
-        seg, _ = track_sequence(slot)
         items = components(seg) if cls(seg) == "Sequence" else [(0, seg, 0)]
         for _, c, start in items:
             if cls(c) in ("Transition", "Filler"):
@@ -392,5 +468,5 @@ def _ref_tracks(slots, selectors, channels) -> tuple[RefTrack, ...]:
             selectors[key] = inner
             segs.append(RefSegment(key, start, c.length, group, src, mapping))
             channels.setdefault(group, set()).update((mapping.selected, *mapping.alternates))
-        tracks.append(RefTrack(n, slot.name or "", tuple(segs)))
+        tracks.append(RefTrack(n, name or "", tuple(segs)))
     return tuple(tracks)

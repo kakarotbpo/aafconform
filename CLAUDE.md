@@ -42,8 +42,27 @@ python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'
 - Group footage can repeat (same file at several group positions), so material
   matches are tie-broken by sync with the cut's own multigroup events
   (`match.sync_index`). No unique synced match means flagged.
-- A track-level effect (e.g. Audio Pan set on the track) wraps the slot's whole
-  Sequence in an OperationGroup. Always go through `aafread.track_sequence()`.
+- A track-level effect wraps the slot's whole Sequence in an OperationGroup.
+  Always go through `aafread.track_sequence()`.
+- Clip pan is exported that way: one "Audio Pan" over the track, each
+  parameter a curve keyed at every clip's first and last frame, times as a
+  fraction of the track length. So pan belongs to events, and the writer
+  rebuilds the curves (`aafwrite._pan`): layout events take the layout's pan.
+- A muted (disabled) clip is a Selector flagged `_DISABLE_CLIP_FLAG` that plays
+  Filler, with the real clip (or group Selector) as its only alternate
+  (`aafread.muted_clip`). Master layouts mute isos per scene, so a track's
+  mapping is channel + mute; layout segments change at scene boundaries and
+  events are split there (`match.cover`).
+- A group Selector's channels have one order: `_AAF_SELECTED` is the index of
+  `Selected` in it, `Alternates` the rest (`aafwrite._select` switches angle).
+- Several video tracks are one Picture slot holding a NestedScope, a scope per
+  track (empty ones are a ScopeReference). Slot ids run in order and that slot
+  takes one id per track (V1..V10 = ids 9-18, sound master 19, audio 20+).
+  Renumbering them crashed Media Composer on import (`aafread.picture_tracks`,
+  ids in `aafwrite.write`).
+- Layout tracks without group audio (SFX, MUSIC, a D-Verb "Audio Track Effect
+  Container" with a ScopeReference) pair with the cut's track of the same name
+  and are copied as they are (Mode.KEEP).
 - A plain group clip (bin name `X.Grp.01`, no `_MLT_GRP`) looks exactly like a
   multigroup in a sequence. Only groups used by the master layout count; any
   other group is matched by material.
@@ -101,7 +120,9 @@ python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'
 - `synthetic.py` - pyaaf2-built fixtures (in the package so the app self-test can use them); `build_avid_group` mirrors the real
   multigroup structure and exercises correction paths the samples don't.
   Real files in `samples/` (git-ignored) are ground truth: `test_conform.py`
-  checks the output matches Avid's own fixed RESULT sample exactly.
+  checks the output matches Avid's own fixed RESULT sample exactly, and the
+  production scene in `samples/Issues_31-11-2026` matches the editor's manual
+  conform (CUT2) property for property, except V1 keeps the cut's camera.
 
 Design constraints:
 - Matching logic stays separate from AAF reading and writing.

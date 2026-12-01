@@ -14,18 +14,24 @@ Given two linked AAFs (no embedded media) exported from Media Composer:
 `aafconform` writes a new AAF with the master layout's audio tracks and the cut's
 edit points. The inputs are never modified.
 
-- Audio tracks the cut already has (for example MIX L and MIX R) are kept exactly
-  as the editor left them, with gain, dissolves and any non-group material such
-  as ADR. An event is only replaced when it is not provably from the correct
-  multigroup and channel, and the same material is found in the master layout.
+- Audio tracks the cut already has (for example MIX L and MIX R) keep the
+  editor's edits, gain, dissolves and any non-group material such as ADR. Each
+  multigroup event plays what the master layout plays at that point: its
+  channel, whether the clip is muted (layouts mute the isos of contributors who
+  aren't in a scene) and its pan. Material cut in from outside the multigroup
+  is swapped in only when the same material is found in the master layout.
 - Tracks the cut lacks are built on the cut's mix track edit points, so split
   edits (L and J cuts) stay split. Audio dissolves are copied, gain is not.
-- Tracks the layout doesn't have (music, SFX) are kept after the layout's tracks.
-  Empty tracks are dropped.
+- Where the master layout changes inside an event (a new scene, so other
+  mutes), the event is split there.
+- Layout tracks with no multigroup audio (music, SFX, effects such as D-Verb)
+  are the cut's track of the same name, unchanged. Cut tracks the layout
+  doesn't have are kept after the layout's tracks. Empty tracks are dropped.
 - Picture is checked too. Multigroup events are kept whatever camera angle they
   play (that's an editing choice). Footage cut in outside the multigroup, such
-  as a camera master clip, is swapped for the multigroup when it is provably the
-  same picture. Effects on the event (Resize and so on) stay.
+  as a camera master clip, is swapped for the multigroup on the same camera when
+  it is provably the same picture, so the angles become switchable. Effects on
+  the event (Resize and so on) stay.
 - When the same footage sits in more than one place in the multigroup, the place
   in sync with the cut's multigroup audio at that point is used. If none is, the
   event is flagged.
@@ -36,7 +42,9 @@ edit points. The inputs are never modified.
 
 Early development. `inspect` and `conform` work against the sample exports from
 Media Composer 25.12, and conformed AAFs have been imported back into Media
-Composer successfully. Not yet tried on an episode-length cut.
+Composer successfully. A production scene (48 audio tracks, ten video tracks,
+per-scene mutes) conforms to the same result as the editor's own manual
+conform; not yet tried on a full episode.
 
 ## Desktop app (Windows)
 

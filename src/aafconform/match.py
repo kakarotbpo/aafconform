@@ -9,9 +9,14 @@ Rules (agreed with the editor):
   Only events that are not provably from the correct multigroup and channel are
   corrected, and only when the same material is found in a reference group.
 - Reference tracks the cut lacks are built on the pin track's edit points, so
-  split edits stay split. Audio dissolves are copied; gain and pan are not.
-- Cut tracks the layout doesn't have (music, SFX) are kept after the layout's
-  tracks. Empty cut tracks are dropped.
+  split edits stay split. Audio dissolves are copied; gain is not.
+- What a group event plays comes from the layout where it sits: the channel,
+  whether the clip is muted (master layouts mute the isos of contributors who
+  aren't in a scene) and its pan. Where the layout changes inside an event (a
+  new scene), the event is split there.
+- Layout tracks without multigroup audio (music, SFX, effects) are the cut's
+  track of the same name, as it is. Cut tracks the layout doesn't have are
+  kept after the layout's tracks. Empty cut tracks are dropped.
 - Picture tracks are repaired in place: multigroup events are kept whatever
   camera angle they play (that is an editorial choice), and footage used
   outside the multigroup is swapped for the multigroup when it is provably the
@@ -30,6 +35,7 @@ from .model import (
     CutItem,
     CutTrack,
     Kind,
+    Mapping,
     Mode,
     OutItem,
     OutTrack,
@@ -46,24 +52,34 @@ class MatchError(Exception):
 
 
 @dataclass(frozen=True)
-class Target:
+class Piece:
+    """The stretch of an event that one reference segment covers."""
+
     seg: RefSegment  # whose mapping (and Selector) applies
     group: str
     src_start: int
-    channel: int  # the channel this event plays in its group
+    length: int
+    offset: int  # from the start of the event
+    channel: int  # the channel the event's material is on in its group
     note: str = ""
+
+    @property
+    def ref_record(self) -> int:
+        """Where this stretch sits on the reference track."""
+        return self.seg.record_start + self.src_start - self.seg.src_start
 
 
 def group_name(ref: Reference, group: str) -> str:
     return ref.group_names.get(group) or f"group {group[-8:]}"
 
 
-def lookup(
+def cover(
     track: RefTrack, group: str, src_start: int, length: int, ref: Reference | None = None
-) -> tuple[RefSegment | None, str]:
-    """Find the reference mapping for a stretch of a group on one track.
+) -> tuple[list[tuple[RefSegment, int, int]] | None, str]:
+    """The reference segments under a stretch of a group on one track.
 
-    Returns (segment, note) on success, or (None, reason) when there is no
+    Returns ([(segment, src_start, length), ...], note) splitting the stretch
+    where the layout's segments change, or (None, reason) when there is no
     single safe answer.
     """
     name = group_name(ref, group) if ref else group
@@ -73,23 +89,33 @@ def lookup(
     end = src_start + length
     overlapping = sorted(
         (s for s in same if s.src_start < end and s.src_end > src_start),
-        key=lambda s: s.src_start,
+        key=lambda s: (s.src_start, s.record_start),
     )
-    if overlapping:
-        if len({s.mapping for s in overlapping}) > 1:
-            return None, f"the reference mapping changes inside this event ({name})"
-        pos = src_start
-        for s in overlapping:
-            if s.src_start > pos:
-                break
-            pos = max(pos, s.src_end)
-        if pos >= end:
-            return overlapping[0], ""
-    mappings = {s.mapping for s in same}
-    if len(mappings) == 1:
+    pieces = []
+    pos = src_start
+    while pos < end:
+        seg = next((s for s in overlapping if s.src_start <= pos < s.src_end), None)
+        if seg is None:
+            break
+        stop = min(seg.src_end, end)
+        pieces.append((seg, pos, stop - pos))
+        pos = stop
+    if pos >= end:
+        return pieces, ""
+    if len({s.mapping for s in same}) == 1:
         seg = overlapping[0] if overlapping else same[0]
-        return seg, f"extends outside the reference's range of {name}; used its only mapping"
+        return [(seg, src_start, length)], (
+            f"extends outside the reference's range of {name}; used its only mapping"
+        )
     return None, f"outside the reference's range of {name}, which has several mappings here"
+
+
+def _pieces(found, channel: int, note: str = "") -> list[Piece]:
+    out = []
+    first = found[0][1]
+    for seg, src, length in found:
+        out.append(Piece(seg, seg.group, src, length, src - first, channel, note))
+    return out
 
 
 def locate_material(ref: Reference, item: CutItem) -> list[tuple[str, int, int]]:
@@ -133,49 +159,48 @@ def sync_at(index: SyncIndex, item: CutItem) -> Sync:
 
 def target_for(
     ref: Reference, track: RefTrack, item: CutItem, sync: Sync = frozenset()
-) -> Target | str:
+) -> list[Piece] | str:
     """Where `item` sits in the correct multigroup, for reference `track`.
 
     Group events from a reference group are looked up directly. Anything else
     (another group, a master clip used directly) is matched by its resolved
-    material. Returns a reason string when there is no single safe answer.
+    material. Returns the pieces (split where the layout changes), or a reason
+    string when there is no single safe answer.
 
     `sync` breaks ties when the material is in more than one place: only a
     place in sync with the cut's multigroup events around the item is taken.
     """
     if item.kind is Kind.GROUP and item.group in ref.groups:
-        seg, note = lookup(track, item.group, item.src_start, item.length, ref)
-        if seg is None:
+        found, note = cover(track, item.group, item.src_start, item.length, ref)
+        if found is None:
             return note
-        return Target(seg, item.group, item.src_start, item.selected, note)
+        return _pieces(found, item.selected, note)
 
     hits = locate_material(ref, item)
     if not hits:
         if item.kind is Kind.GROUP:
             return f"{group_name(ref, item.group)} is not in the reference"
         return NOT_GROUP
-    found = []
+    options = []
     reasons = []
     for g, ch, pos in hits:
-        seg, note = lookup(track, g, pos, item.length, ref)
-        if seg is None:
+        found, note = cover(track, g, pos, item.length, ref)
+        if found is None:
             reasons.append(note)
         else:
-            found.append(
-                Target(seg, g, pos, ch, "matched by material" + (f"; {note}" if note else ""))
-            )
-    if not found:
+            options.append(_pieces(found, ch, _join("matched by material", note)))
+    if not options:
         return reasons[0]
     # Prefer hits on the channel this track plays.
-    pool = [t for t in found if t.channel == t.seg.mapping.selected] or found
-    places = {(t.group, t.src_start) for t in pool}
+    pool = [o for o in options if all(p.channel == p.seg.mapping.selected for p in o)] or options
+    places = {(o[0].group, o[0].src_start) for o in pool}
     if len(places) > 1 and sync:
-        synced = [t for t in pool if (t.group, t.src_start - item.record_start) in sync]
-        if len({(t.group, t.src_start) for t in synced}) == 1:
-            t = synced[0]
-            return replace(t, note=f"{t.note}; the only match in sync with the multigroup here")
+        synced = [o for o in pool if (o[0].group, o[0].src_start - item.record_start) in sync]
+        if len({(o[0].group, o[0].src_start) for o in synced}) == 1:
+            note = "the only match in sync with the multigroup here"
+            return [replace(p, note=f"{p.note}; {note}") for p in synced[0]]
     if len(places) > 1:
-        names = ", ".join(sorted({group_name(ref, t.group) for t in pool}))
+        names = ", ".join(sorted({group_name(ref, o[0].group) for o in pool}))
         return (
             f"material appears in {len(places)} places in the reference ({names}) "
             "and none is uniquely in sync with the multigroup here"
@@ -183,25 +208,24 @@ def target_for(
     return pool[0]
 
 
-def _track_mapping_at(ref: Reference, track: RefTrack, item: CutItem) -> int | None:
-    """The channel reference `track` plays where `item` sits, if known."""
-    if item.kind is Kind.GROUP and item.group in ref.groups:
-        seg, _ = lookup(track, item.group, item.src_start, item.length, ref)
-        return seg.mapping.selected if seg else None
-    return None
+def _channels_at(ref: Reference, track: RefTrack, group: str, src: int, length: int) -> set:
+    found, _ = cover(track, group, src, length, ref)
+    return {seg.mapping.selected for seg, _, _ in found} if found else set()
 
 
 def score(ref: Reference, rtrack: RefTrack, ctrack: CutTrack) -> int:
-    """How many of the cut track's events play what `rtrack` plays."""
+    """How many of the cut track's events play the channel `rtrack` plays there.
+
+    Whether the event is muted doesn't count: that is state, not the mapping.
+    """
     n = 0
     for it in ctrack.items:
         if it.kind is Kind.GROUP and it.group in ref.groups:
-            if _track_mapping_at(ref, rtrack, it) == it.selected:
+            if _channels_at(ref, rtrack, it.group, it.src_start, it.length) == {it.selected}:
                 n += 1
         elif it.kind in (Kind.GROUP, Kind.OTHER):
             for g, ch, pos in locate_material(ref, it):
-                seg, _ = lookup(rtrack, g, pos, it.length, ref)
-                if seg and seg.mapping.selected == ch:
+                if _channels_at(ref, rtrack, g, pos, it.length) == {ch}:
                     n += 1
                     break
     return n
@@ -245,7 +269,7 @@ def repair(
     sync: SyncIndex = (),
     editorial: bool = False,
 ) -> OutTrack:
-    """Keep a cut track, swapping only events not from the right multigroup.
+    """Keep a cut track, making its multigroup events play what the layout plays.
 
     With `editorial` (picture), the channel a multigroup event plays is the
     editor's choice of camera and is never changed.
@@ -262,84 +286,126 @@ def repair(
         if it.timing_change:
             out.append(OutItem(Status.FLAGGED, note="speed change or timewarp: left as is", **base))
             continue
-        if it.kind is Kind.GROUP and it.group in ref.groups and editorial:
+        direct = it.kind is Kind.GROUP and it.group in ref.groups
+        if editorial and it.muted and not direct:
+            out.append(OutItem(Status.FLAGGED, note=f"{it.label}: disabled: left as is", **base))
+            continue
+        if direct and editorial:
             out.append(
                 OutItem(
                     Status.KEPT,
                     group=it.group,
                     src_start=it.src_start,
                     channel=it.selected,
+                    muted=it.muted,
                     **base,
                 )
             )
             continue
-        if it.kind is Kind.GROUP and it.group in ref.groups:
-            seg, note = lookup(rtrack, it.group, it.src_start, it.length, ref)
-            if seg is None:
-                out.append(OutItem(Status.FLAGGED, note=note + ": left as is", **base))
-            elif seg.mapping.selected == it.selected:
-                out.append(
-                    OutItem(
-                        Status.KEPT,
-                        group=it.group,
-                        src_start=it.src_start,
-                        channel=it.selected,
-                        note=note,
-                        **base,
-                    )
-                )
-            else:
-                out.append(
-                    OutItem(
-                        Status.CORRECTED,
-                        ref_key=seg.key,
-                        group=it.group,
-                        src_start=it.src_start,
-                        channel=seg.mapping.selected,
-                        note=(
-                            f"was playing channel {it.selected}, the layout plays "
-                            f"channel {seg.mapping.selected} here" + (f"; {note}" if note else "")
-                        ),
-                        **base,
-                    )
-                )
-            continue
-        # Foreign group, or a plain clip: only correct it if it is provably the
-        # same material as what this track plays in a reference group.
+        # A foreign group or a plain clip is only corrected when it is provably
+        # the same material as what this track plays in a reference group.
         t = target_for(ref, rtrack, it, sync_at(sync, it))
-        if isinstance(t, Target) and t.channel == t.seg.mapping.selected:
-            out.append(
-                OutItem(
-                    Status.CORRECTED,
-                    ref_key=t.seg.key,
-                    group=t.group,
-                    src_start=t.src_start,
-                    channel=t.channel,
-                    note=f"was {it.label}, same material; now from the multigroup ({t.note})",
-                    **base,
-                )
-            )
-        elif isinstance(t, Target) and editorial:
-            note = (
-                f"{it.label}: same picture as channel {t.channel} of "
-                f"{group_name(ref, t.group)}, a different camera from the layout's "
-                f"channel {t.seg.mapping.selected}: left as is"
-            )
+        if isinstance(t, str):
+            if it.kind is Kind.OTHER and t == NOT_GROUP:
+                out.append(OutItem(Status.KEPT_OTHER, note=it.label, **base))
+            elif direct:
+                out.append(OutItem(Status.FLAGGED, note=f"{t}: left as is", **base))
+            else:
+                out.append(OutItem(Status.FLAGGED, note=f"{it.label}: {t}: left as is", **base))
+            continue
+        # Picture keeps the camera the cut showed, switchable now that it is
+        # the multigroup; audio must be the channel this track plays.
+        wrong = [p for p in t if p.channel not in _choices(p.seg.mapping, editorial)]
+        if not direct and wrong:
+            note = _other_channel(ref, it, wrong[0], editorial)
             out.append(OutItem(Status.FLAGGED, note=note, **base))
-        elif isinstance(t, Target):
-            note = (
-                f"{it.label}: material is channel {t.channel} of {group_name(ref, t.group)}, "
-                f"but this track plays channel {t.seg.mapping.selected}: left as is"
-            )
-            out.append(OutItem(Status.FLAGGED, note=note, **base))
-        elif it.kind is Kind.OTHER and t == NOT_GROUP:
-            out.append(OutItem(Status.KEPT_OTHER, note=it.label, **base))
-        else:
-            out.append(OutItem(Status.FLAGGED, note=f"{it.label}: {t}: left as is", **base))
+            continue
+        t = _unsplit_if_needed(t, it, ctrack.items)
+        if isinstance(t, str):
+            out.append(OutItem(Status.FLAGGED, note=f"{t}: left as is", **base))
+            continue
+        out.extend(_repaired(it, p, direct, editorial) for p in t)
     name = ctrack.name if editorial else rtrack.name
     return OutTrack(
         name, Mode.REPAIR, ctrack.index, rtrack.index, tuple(out), ctrack.length, ctrack.kind
     )
+
+
+def _unsplit_if_needed(t: list[Piece], it: CutItem, items) -> list[Piece] | str:
+    """Keep an event whole where splitting it would break something.
+
+    Splitting cuts an effect's keyframes in two, and a piece shorter than the
+    dissolve next to it is not a valid sequence. Then the event stays whole
+    when the layout plays the same either side; otherwise there is no safe
+    answer (returned as a reason).
+    """
+    if len(t) < 2:
+        return t
+    k = items.index(it)
+    before = items[k - 1] if k > 0 and items[k - 1].kind is Kind.TRANSITION else None
+    after = items[k + 1] if k + 1 < len(items) and items[k + 1].kind is Kind.TRANSITION else None
+    if it.keyframed:
+        why = "its effects have keyframes"
+    elif (before and t[0].length < before.length) or (after and t[-1].length < after.length):
+        why = "the scene change is under a dissolve"
+    else:
+        return t
+    if len({p.seg.mapping for p in t}) > 1:
+        return f"the layout changes inside this event and {why}"
+    note = f"the layout changes inside this event; not split: {why}"
+    return [replace(t[0], length=it.length, note=_join(t[0].note, note))]
+
+
+def _join(*notes: str) -> str:
+    return "; ".join(n for n in notes if n)
+
+
+def _choices(m: Mapping, editorial: bool) -> tuple[int, ...]:
+    """Channels a corrected event may play: any camera of the group for picture."""
+    return (m.selected, *m.alternates) if editorial else (m.selected,)
+
+
+def _other_channel(ref: Reference, it: CutItem, p: Piece, editorial: bool) -> str:
+    group = group_name(ref, p.group)
+    if editorial:
+        return (
+            f"{it.label}: same picture as channel {p.channel} of {group}, which the "
+            "layout's group clip has no angle for: left as is"
+        )
+    return (
+        f"{it.label}: material is channel {p.channel} of {group}, "
+        f"but this track plays channel {p.seg.mapping.selected}: left as is"
+    )
+
+
+def _repaired(it: CutItem, p: Piece, direct: bool, editorial: bool = False) -> OutItem:
+    m = p.seg.mapping
+    kw = dict(
+        record_start=it.record_start + p.offset,
+        length=p.length,
+        cut_index=it.index,
+        ref_key=p.seg.key,
+        group=p.group,
+        src_start=p.src_start,
+        channel=p.channel if editorial else m.selected,
+        muted=m.muted,
+        ref_record=p.ref_record,
+    )
+    if not direct:
+        what = "picture" if editorial else "material"
+        camera = ""
+        if editorial and p.channel != m.selected:
+            camera = f"; on the same camera (channel {p.channel}; the layout has {m.selected})"
+        note = f"was {it.label}, same {what}; now from the multigroup{camera} ({p.note})"
+        return OutItem(Status.CORRECTED, note=note, **kw)
+    changes = []
+    if m.selected != it.selected:
+        was = f"was playing channel {it.selected}"
+        changes.append(f"{was}, the layout plays channel {m.selected} here")
+    if m.muted != it.muted:
+        changes.append("muted, as in the layout" if m.muted else "unmuted, as in the layout")
+    status = Status.CORRECTED if changes else Status.KEPT
+    return OutItem(status, note=_join(*changes, p.note), **kw)
 
 
 def build(ref: Reference, rtrack: RefTrack, pin: CutTrack, sync: SyncIndex = ()) -> OutTrack:
@@ -362,19 +428,25 @@ def build(ref: Reference, rtrack: RefTrack, pin: CutTrack, sync: SyncIndex = ())
             )
             continue
         t = target_for(ref, rtrack, it, sync_at(sync, it))
-        if isinstance(t, Target):
-            out.append(
-                OutItem(
-                    Status.BUILT,
-                    it.record_start,
-                    it.length,
-                    ref_key=t.seg.key,
-                    group=t.group,
-                    src_start=t.src_start,
-                    channel=t.seg.mapping.selected,
-                    note=t.note,
+        if isinstance(t, list):
+            t = _unsplit_if_needed(t, it, pin.items)
+        if isinstance(t, list):
+            for p in t:
+                m = p.seg.mapping
+                out.append(
+                    OutItem(
+                        Status.BUILT,
+                        it.record_start + p.offset,
+                        p.length,
+                        ref_key=p.seg.key,
+                        group=p.group,
+                        src_start=p.src_start,
+                        channel=m.selected,
+                        muted=m.muted,
+                        ref_record=p.ref_record,
+                        note=p.note,
+                    )
                 )
-            )
         elif it.kind is Kind.OTHER and t == NOT_GROUP:
             out.append(
                 OutItem(Status.FILLER, it.record_start, it.length, note=f"pin has {it.label}")
@@ -424,7 +496,7 @@ def _replace(i: OutItem, **kw) -> OutItem:
     return replace(i, **kw)
 
 
-def extra(ref: Reference, ctrack: CutTrack) -> OutTrack:
+def _as_is(ref: Reference, ctrack: CutTrack, why: str) -> tuple[OutItem, ...]:
     out = []
     for it in ctrack.items:
         base = dict(record_start=it.record_start, length=it.length, cut_index=it.index)
@@ -433,16 +505,38 @@ def extra(ref: Reference, ctrack: CutTrack) -> OutTrack:
         elif it.kind is Kind.TRANSITION:
             out.append(OutItem(Status.TRANSITION, **base))
         elif it.kind is Kind.GROUP or locate_material(ref, it):
-            out.append(
-                OutItem(
-                    Status.FLAGGED,
-                    note=f"{it.label}: multigroup audio on a track the layout doesn't have",
-                    **base,
-                )
-            )
+            out.append(OutItem(Status.FLAGGED, note=f"{it.label}: multigroup audio {why}", **base))
         else:
             out.append(OutItem(Status.KEPT_OTHER, note=it.label, **base))
-    return OutTrack(ctrack.name, Mode.EXTRA, ctrack.index, None, tuple(out), ctrack.length)
+    return tuple(out)
+
+
+def extra(ref: Reference, ctrack: CutTrack) -> OutTrack:
+    items = _as_is(ref, ctrack, "on a track the layout doesn't have")
+    return OutTrack(ctrack.name, Mode.EXTRA, ctrack.index, None, items, ctrack.length)
+
+
+def keep(ref: Reference, rtrack: RefTrack, ctrack: CutTrack) -> OutTrack:
+    """A layout track without multigroup audio: the cut's track of that name."""
+    items = _as_is(ref, ctrack, "on a track the layout has no multigroup audio on")
+    return OutTrack(rtrack.name, Mode.KEEP, ctrack.index, rtrack.index, items, ctrack.length)
+
+
+def pair_by_name(ref: Reference, cut: Cut, used: set[int]) -> dict[int, int]:
+    """Layout tracks without multigroup audio -> unused cut tracks of the same name.
+
+    Names repeat (several SFX or MUSIC tracks), so they pair up in order.
+    """
+    pairs: dict[int, int] = {}
+    taken = set(used)
+    for r in ref.tracks:
+        if r.segments:
+            continue
+        c = next((c for c in cut.tracks if c.index not in taken and c.name == r.name), None)
+        if c is not None:
+            pairs[r.index] = c.index
+            taken.add(c.index)
+    return pairs
 
 
 def plan(ref: Reference, cut: Cut, pin: int | None = None) -> Plan:
@@ -454,20 +548,32 @@ def plan(ref: Reference, cut: Cut, pin: int | None = None) -> Plan:
     pin_index = choose_pin(ref, cut, pairs, pin)
     pin_track = cut.tracks[pin_index]
     sync = sync_index(ref, cut)
+    named = pair_by_name(ref, cut, set(pairs.values()))
     tracks = []
+    warnings = []
     for r in ref.tracks:
         if r.index in pairs:
             tracks.append(repair(ref, r, cut.tracks[pairs[r.index]], sync))
-        else:
+        elif r.segments:
             tracks.append(build(ref, r, pin_track, sync))
+        elif r.index in named:
+            tracks.append(keep(ref, r, cut.tracks[named[r.index]]))
+        else:
+            filler = OutItem(Status.FILLER, 0, pin_track.length)
+            tracks.append(OutTrack(r.name, Mode.KEEP, None, r.index, (filler,), pin_track.length))
+            warnings.append(
+                f"layout track A{r.index + 1} '{r.name}' has no multigroup audio and the cut "
+                "has no track of that name: left empty"
+            )
     picture = []
     if ref.picture:
+        playing = [r for r in ref.picture if r.segments] or [ref.picture[0]]
         for c in cut.picture:
-            r = ref.picture[min(c.index, len(ref.picture) - 1)]
+            same = ref.picture[c.index] if c.index < len(ref.picture) else None
+            r = same if same is not None and same.segments else playing[0]
             picture.append(repair(ref, r, c, sync, editorial=True))
-    used = set(pairs.values())
+    used = set(pairs.values()) | set(named.values())
     dropped = []
-    warnings = []
     for c in cut.tracks:
         if c.index in used:
             continue

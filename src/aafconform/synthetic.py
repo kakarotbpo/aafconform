@@ -169,13 +169,19 @@ GROUP_LEN = 1000
 AUDIO_GAIN_AUID = "9d2ea894-0968-11d3-8a38-0050040ef7d2"
 AUDIO_DISSOLVE_AUID = "0c3bea41-fc05-11d2-8a29-0050040ef7d2"
 AUDIO_PAN_AUID = "9d2ea893-0968-11d3-8a38-0050040ef7d2"
+PAN_PARAM_AUID = "e4962322-2267-11d3-8a4c-0050040ef7d2"  # Avid's pan position
 CHANNELS = {2: "MIX_L", 3: "MIX_R", 4: "ISO_1", 5: "ISO_2"}
-LAYOUT = [  # reference tracks: name, selected channel, alternates
-    ("MIX L", 2, (4, 5)),
-    ("MIX R", 3, ()),
-    ("ISO 1", 4, (2, 5)),
-    ("ISO 2", 5, (2, 4)),
+LAYOUT = [  # reference tracks: name, selected channel, alternates, pan
+    ("MIX L", 2, (4, 5), 0.0),
+    ("MIX R", 3, (), 1.0),
+    ("ISO 1", 4, (2, 5), 0.25),
+    ("ISO 2", 5, (2, 4), 0.75),
 ]
+# The layout mutes ISO 2 from group frame SCENE_2 on (its contributor isn't in
+# the second scene), as master layouts do.
+SCENE_2 = 320
+ADR_PAN = 0.375  # the ADR clip's own pan in the cut
+PICTURE = (6, (1,))  # the layout's camera (CAM2) and the other angle (CAM)
 
 
 def _ids(names):
@@ -263,11 +269,16 @@ def _spatial(f, op, clip, length):
     return og
 
 
-def _picture_selector(f, op, inner, start, length):
+def _picture_selector(f, op, inner, start, length, selected=1, alternates=()):
     sel = f.create.Selector(media_kind="picture", length=length)
-    clip = _clip(f, inner, 1, start, length, "picture")
-    sel["Selected"].value = _spatial(f, op, clip, length)
-    _attr(f, sel, "ComponentAttributeList", "_AAF_SELECTED", 0)
+    angle = _clip(f, inner, selected, start, length, "picture")
+    sel["Selected"].value = _spatial(f, op, angle, length)
+    others = []
+    for a in alternates:
+        others.append(_spatial(f, op, _clip(f, inner, a, start, length, "picture"), length))
+    sel["Alternates"].value = others
+    order = sorted([selected, *alternates])
+    _attr(f, sel, "ComponentAttributeList", "_AAF_SELECTED", order.index(selected))
     return sel
 
 
@@ -292,8 +303,9 @@ def _library(f, ids, group_id, grp_id):
     like the camera clip in the real samples: the same frames sit at two group
     positions, so matching picture by material alone is ambiguous.
     """
-    masters = {n: _sound_master(f, n, ids) for n in ids if n != "CAM"}
+    masters = {n: _sound_master(f, n, ids) for n in ids if not n.startswith("CAM")}
     masters["CAM"] = _picture_master(f, "CAM", ids)
+    masters["CAM2"] = _picture_master(f, "CAM2", ids, length=GROUP_LEN)
     inner = f.create.CompositionMob("")
     inner.mob_id = group_id
     f.content.mobs.append(inner)
@@ -303,6 +315,11 @@ def _library(f, ids, group_id, grp_id):
     vseq.components.append(_clip(f, masters["CAM"], 1, 0, CAM_LEN, "picture"))
     vseq.length = GROUP_LEN
     v.segment = vseq
+    v2 = inner.create_timeline_slot(RATE, slot_id=PICTURE[0])
+    v2seq = f.create.Sequence(media_kind="picture")
+    v2seq.components.append(_clip(f, masters["CAM2"], 1, 0, GROUP_LEN, "picture"))
+    v2seq.length = GROUP_LEN
+    v2.segment = v2seq
     for slot_id, name in CHANNELS.items():
         s = inner.create_timeline_slot(RATE, slot_id=slot_id)
         seq = f.create.Sequence(media_kind="sound")
@@ -329,9 +346,10 @@ def _sequence(f, name, length):
     return seq
 
 
-def _sound_track(f, seq, slot_id, name, components, length, track_effect=None):
-    """A sound track; `track_effect` wraps the whole track as Avid does for
-    track-level effects such as Audio Pan."""
+def _sound_track(f, seq, slot_id, name, components, length, pan=None):
+    """A sound track. `pan` is (Audio Pan OperationDef, value per component):
+    Media Composer exports clip pan as one Audio Pan over the whole track,
+    keyed at each clip's first and last frame."""
     slot = seq.create_timeline_slot(RATE, slot_id=slot_id)
     slot["SlotName"].value = name
     slot["PhysicalTrackNumber"].value = slot_id - 1
@@ -339,28 +357,86 @@ def _sound_track(f, seq, slot_id, name, components, length, track_effect=None):
     for c in components:
         s.components.append(c)
     s.length = length
-    if track_effect is not None:
-        wrapper = f.create.OperationGroup(track_effect, length=length, media_kind="sound")
-        wrapper.segments.append(s)
-        slot.segment = wrapper
-    else:
+    if pan is None:
         slot.segment = s
+        return slot
+    from fractions import Fraction
+
+    from aaf2.misc import LinearInterp
+
+    op, values = pan
+    wrapper = f.create.OperationGroup(op, length=length, media_kind="sound")
+    wrapper.segments.append(s)
+    curve = f.create.VaryingValue(f.dictionary.lookup_parameterdef("Pan"), LinearInterp)
+    pos = 0
+    for n, (c, value) in enumerate(zip(components, values, strict=True)):
+        if c.classdef.class_name == "Transition":
+            pos -= c.length
+            continue
+        end = pos + c.length
+        if n + 1 < len(components) and components[n + 1].classdef.class_name == "Transition":
+            end -= components[n + 1].length  # one curve: keys stop where the next clip starts
+        if value is not None:
+            curve.add_keyframe(Fraction(pos, length), value)
+            curve.add_keyframe(Fraction(end - 1, length), value)
+        pos += c.length
+    wrapper.parameters.append(curve)
+    slot.segment = wrapper
     return slot
+
+
+def _pan_def(f):
+    op = _opdef(f, AUDIO_PAN_AUID, "Audio Pan", 1)
+    param = f.create.ParameterDef(PAN_PARAM_AUID, "Pan", "", "Rational")
+    f.dictionary.register_def(param)
+    from aaf2.misc import LinearInterp
+
+    f.dictionary.register_def(f.create.InterpolationDef(LinearInterp, "LinearInterp", ""))
+    return op
+
+
+def _muted(f, comp, kind="sound"):
+    """Avid's clip mute: a Selector playing filler, the clip its alternate."""
+    sel = f.create.Selector(media_kind=kind, length=comp.length)
+    sel["Selected"].value = f.create.Filler(media_kind=kind, length=comp.length)
+    sel["Alternates"].value = [comp]
+    _attr(f, sel, "ComponentAttributeList", "_DISABLE_CLIP_FLAG", 1)
+    _attr(f, sel, "ComponentAttributeList", "_AAF_SELECTED", 0)
+    return sel
 
 
 SPATIAL_AUID = "3a9a7d4f-5b52-4bd4-9cd2-7c3c4f0f5a01"
 RESIZE_AUID = "3a9a7d4f-5b52-4bd4-9cd2-7c3c4f0f5a02"
 
 
-def _picture_track(f, seq, components, length):
-    """V1, created before the audio tracks so it sits first, as in Avid."""
+def _picture_track(f, seq, components, length, empty_above=0):
+    """V1, created before the audio tracks so it sits first, as in Avid.
+
+    With `empty_above`, V1 and that many empty video tracks above it, the way
+    Media Composer exports several video tracks: one NestedScope, a scope per
+    track, an empty track being a ScopeReference to the one below.
+    """
     slot = seq.create_timeline_slot(RATE, slot_id=9)
     slot["PhysicalTrackNumber"].value = 1
     s = f.create.Sequence(media_kind="picture")
     for c in components:
         s.components.append(c)
     s.length = length
-    slot.segment = s
+    if not empty_above:
+        slot.segment = s
+        return slot
+    scopes = [s]
+    for _ in range(empty_above):
+        ref = f.create.ScopeReference(media_kind="picture", length=length)
+        ref["RelativeScope"].value = 0
+        ref["RelativeSlot"].value = 1
+        above = f.create.Sequence(media_kind="picture")
+        above.components.append(ref)
+        above.length = length
+        scopes.append(above)
+    nested = f.create.NestedScope(media_kind="picture", length=length)
+    nested["Slots"].value = scopes
+    slot.segment = nested
     return slot
 
 
@@ -386,36 +462,50 @@ def build_avid_group(reference_path: str, cut_path: str) -> None:
       220-240  filler
     Cut A2 'MIX R': group MIX R, then the MIX_R master clip used directly
     (corrected), then filler.
-    A1 and A2 are wrapped in a track-level Audio Pan, as Media Composer
-    exports them when pan is set on the track: kept, but not copied to the
-    built tracks.
+    The first MIX R event is muted, which the layout doesn't: unmuted.
+    A1 and A2 are panned centre (the wrong template); the layout pans each
+    track its own way, which is what events from the layout get. The ADR
+    keeps its own pan.
+    The layout mutes ISO 2 from group frame SCENE_2, so a built ISO 2 event
+    across it is split there.
     Cut A3: music. Cut A4: empty.
-    Cut V1:
+    Cut V1, with an empty V2 above it (so a NestedScope):
       0-50     group picture                         -> kept
       50-90    Resize over the CAM master clip used directly, frames 200-240
                -> corrected to the group at 200 (not 700: the audio at 50-90
-               is the group at 200, so only 200 is in sync); Resize stays
+               is the group at 200, so only 200 is in sync); Resize stays,
+               and so does the camera: CAM, though the layout plays CAM2
       90-240   filler
     """
     from aaf2.mobid import MobID
 
-    ids = _ids([*CHANNELS.values(), "ADR", "MUSIC", "CAM"])
+    ids = _ids([*CHANNELS.values(), "ADR", "MUSIC", "CAM", "CAM2"])
     group_id, grp_id = MobID.new(), MobID.new()
 
     with aaf2.open(reference_path, "w") as f:
         _, inner = _library(f, ids, group_id, grp_id)
         spatial = _opdef(f, SPATIAL_AUID, "SpatialAdapter", 1, "picture")
+        pan = _pan_def(f)
         seq = _sequence(f, "MASTER LAYOUT", GROUP_LEN)
-        _picture_track(f, seq, [_picture_selector(f, spatial, inner, 0, GROUP_LEN)], GROUP_LEN)
-        for n, (name, sel, alts) in enumerate(LAYOUT):
-            comp = _group_selector(f, inner, sel, alts, 0, GROUP_LEN)
-            _sound_track(f, seq, 2 + n, name, [comp], GROUP_LEN)
+        picture = _picture_selector(f, spatial, inner, 0, GROUP_LEN, *PICTURE)
+        _picture_track(f, seq, [picture], GROUP_LEN)
+        for n, (name, sel, alts, value) in enumerate(LAYOUT):
+            if name == "ISO 2":
+                rest = GROUP_LEN - SCENE_2
+                comps = [
+                    _group_selector(f, inner, sel, alts, 0, SCENE_2),
+                    _muted(f, _group_selector(f, inner, sel, alts, SCENE_2, rest)),
+                ]
+            else:
+                comps = [_group_selector(f, inner, sel, alts, 0, GROUP_LEN)]
+            values = [value] * len(comps)
+            _sound_track(f, seq, 2 + n, name, comps, GROUP_LEN, pan=(pan, values))
 
     with aaf2.open(cut_path, "w") as f:
         masters, inner = _library(f, ids, group_id, grp_id)
         gain = _opdef(f, AUDIO_GAIN_AUID, "Audio Gain", 1)
         dissolve = _opdef(f, AUDIO_DISSOLVE_AUID, "Audio Dissolve", 2)
-        pan = _opdef(f, AUDIO_PAN_AUID, "Audio Pan", 1)
+        pan = _pan_def(f)
         spatial = _opdef(f, SPATIAL_AUID, "SpatialAdapter", 1, "picture")
         resize = _opdef(f, RESIZE_AUID, "PaintResize_v2", 1, "picture")
         length = 240
@@ -429,11 +519,11 @@ def build_avid_group(reference_path: str, cut_path: str) -> None:
         rseq.length = 40
         resized.segments.append(rseq)
         v1 = [
-            _picture_selector(f, spatial, inner, 100, 50),
+            _picture_selector(f, spatial, inner, 100, 50, 1, (PICTURE[0],)),
             resized,
             f.create.Filler(media_kind="picture", length=150),
         ]
-        _picture_track(f, seq, v1, length)
+        _picture_track(f, seq, v1, length, empty_above=1)
 
         a1 = [_group_selector(f, inner, 2, (4, 5), 100, 50)]
         wrapped = f.create.OperationGroup(gain, length=40, media_kind="sound")
@@ -450,13 +540,14 @@ def build_avid_group(reference_path: str, cut_path: str) -> None:
         a1.append(_clip(f, masters["ADR"], 1, 10, 30, "sound"))
         a1.append(_clip(f, masters["ISO_2"], 1, 500, 20, "sound"))
         a1.append(f.create.Filler(media_kind="sound", length=20))
-        _sound_track(f, seq, 2, "MIX L", a1, length, track_effect=pan)
+        centre = [0.5, 0.5, None, 0.5, 0.5, ADR_PAN, 0.5, None]
+        _sound_track(f, seq, 2, "MIX L", a1, length, pan=(pan, centre))
 
         a2 = [
-            _group_selector(f, inner, 3, (), 100, 50),
+            _muted(f, _group_selector(f, inner, 3, (), 100, 50)),
             _clip(f, masters["MIX_R"], 1, 200, 40, "sound"),
             f.create.Filler(media_kind="sound", length=150),
         ]
-        _sound_track(f, seq, 3, "MIX R", a2, length, track_effect=pan)
+        _sound_track(f, seq, 3, "MIX R", a2, length, pan=(pan, [0.5, 0.5, None]))
         _sound_track(f, seq, 4, "", [_clip(f, masters["MUSIC"], 1, 0, length, "sound")], length)
         _sound_track(f, seq, 5, "", [f.create.Filler(media_kind="sound", length=length)], length)

@@ -56,9 +56,9 @@ def test_preview_writes_nothing(files):
     ]
     assert r["dropped"] == ["A4"]
     assert r["totals"] == {
-        "kept": 4,
-        "built": 10,
-        "corrected": 4,
+        "kept": 3,
+        "built": 11,  # ISO 2's event across the scene change is two
+        "corrected": 5,  # MIX R's first event unmuted among them
         "other": 2,
         "flagged": 1,
         "effects": 2,  # Resize on V1, Audio Gain on MIX L (pan is track-level)

@@ -71,40 +71,41 @@ def track(index, items, name="", length=None):
 # --- lookup -----------------------------------------------------------------
 
 
-def test_lookup_covered_by_one_segment():
+def test_cover_by_one_segment():
     t = RefTrack(0, "MIX", (seg(0, G, 0, 100, MIX),))
-    s, note = match.lookup(t, G, 10, 50)
-    assert s.key == 0 and note == ""
+    found, note = match.cover(t, G, 10, 50)
+    assert [(s.key, src, n) for s, src, n in found] == [(0, 10, 50)] and note == ""
 
 
-def test_lookup_covered_by_two_segments_with_same_mapping():
+def test_cover_splits_where_the_layout_changes_segment():
+    # Master layouts change segment at scene boundaries, even with the same mapping.
     t = RefTrack(0, "MIX", (seg(0, G, 0, 100, MIX), seg(1, G, 100, 100, MIX, rec=100)))
-    s, note = match.lookup(t, G, 80, 50)
-    assert s is not None and note == ""
+    found, note = match.cover(t, G, 80, 50)
+    assert [(s.key, src, n) for s, src, n in found] == [(0, 80, 20), (1, 100, 30)]
 
 
-def test_lookup_refuses_mapping_change_inside_event():
+def test_cover_splits_where_the_mapping_changes():
     t = RefTrack(0, "MIX", (seg(0, G, 0, 100, MIX), seg(1, G, 100, 100, ISO, rec=100)))
-    s, note = match.lookup(t, G, 80, 50)
-    assert s is None and "changes inside" in note
+    found, _ = match.cover(t, G, 80, 50)
+    assert [s.mapping for s, _, _ in found] == [MIX, ISO]
 
 
-def test_lookup_outside_range_uses_the_only_mapping_with_a_note():
+def test_cover_outside_range_uses_the_only_mapping_with_a_note():
     t = RefTrack(0, "MIX", (seg(0, G, 0, 100, MIX),))
-    s, note = match.lookup(t, G, 150, 20)
-    assert s.key == 0 and "outside" in note
+    found, note = match.cover(t, G, 150, 20)
+    assert [(s.key, src, n) for s, src, n in found] == [(0, 150, 20)] and "outside" in note
 
 
-def test_lookup_outside_range_with_several_mappings_is_refused():
+def test_cover_outside_range_with_several_mappings_is_refused():
     t = RefTrack(0, "MIX", (seg(0, G, 0, 100, MIX), seg(1, G, 200, 100, ISO, rec=100)))
-    s, note = match.lookup(t, G, 150, 20)
-    assert s is None and "several mappings" in note
+    found, note = match.cover(t, G, 150, 20)
+    assert found is None and "several mappings" in note
 
 
-def test_lookup_group_not_on_track():
+def test_cover_group_not_on_track():
     t = RefTrack(0, "MIX", (seg(0, G, 0, 100, MIX),))
-    s, note = match.lookup(t, H, 0, 10)
-    assert s is None and "not on reference track" in note
+    found, note = match.cover(t, H, 0, 10)
+    assert found is None and "not on reference track" in note
 
 
 # --- repair (the cut already has the track) ----------------------------------
@@ -220,6 +221,75 @@ def test_material_in_two_groups_is_ambiguous():
     assert "2 places in the reference" in p.tracks[0].items[1].note
 
 
+# --- mute, scene changes ------------------------------------------------------
+
+MUTED_ISO = Mapping(4, (2,), muted=True)
+
+
+def scenes_reference():
+    """ISO is muted from group frame 300: its contributor isn't in scene 2."""
+    return reference(segments_iso=[seg(1, G, 0, 300, ISO), seg(2, G, 300, 700, MUTED_ISO, 300)])
+
+
+def test_built_event_across_a_scene_change_is_split_and_muted_after_it():
+    cut = Cut((track(0, [grp(0, 0, 50, 100), grp(1, 50, 60, 280)]),))
+    iso = match.plan(scenes_reference(), cut).tracks[1]
+    got = [(i.status, i.record_start, i.length, i.src_start, i.muted) for i in iso.items]
+    assert got == [
+        (Status.BUILT, 0, 50, 100, False),
+        (Status.BUILT, 50, 20, 280, False),
+        (Status.BUILT, 70, 40, 300, True),
+    ]
+    assert [i.ref_record for i in iso.items] == [100, 280, 300]
+
+
+def test_kept_event_takes_the_layouts_mute():
+    a1 = track(0, [grp(0, 0, 50, 100)])
+    iso = track(1, [grp(0, 0, 50, 100, selected=4), grp(1, 50, 40, 400, selected=4)])
+    items = match.plan(scenes_reference(), Cut((a1, iso))).tracks[1].items
+    assert [(i.status, i.muted) for i in items] == [
+        (Status.KEPT, False),
+        (Status.CORRECTED, True),
+    ]
+    assert items[1].note == "muted, as in the layout"
+
+
+def test_muted_event_unmuted_where_the_layout_plays_it():
+    a1 = track(0, [grp(0, 0, 50, 100, muted=True)])
+    item = match.plan(reference(), Cut((a1,))).tracks[0].items[0]
+    assert (item.status, item.muted, item.note) == (
+        Status.CORRECTED,
+        False,
+        "unmuted, as in the layout",
+    )
+
+
+def test_keyframed_effect_across_a_scene_change_is_not_split():
+    a1 = track(0, [grp(0, 0, 50, 100)])
+    gain = grp(0, 0, 60, 280, selected=4, effects=("Audio Gain",), keyframed=True)
+    # The mapping (mute) changes inside it: splitting would cut the keyframes.
+    item = match.plan(scenes_reference(), Cut((a1, track(1, [gain])))).tracks[1].items[0]
+    assert item.status is Status.FLAGGED and "keyframes" in item.note
+    # Same mapping either side: kept whole, noted.
+    same = reference(segments_iso=[seg(1, G, 0, 300, ISO), seg(2, G, 300, 700, ISO, 300)])
+    item = match.plan(same, Cut((a1, track(1, [gain])))).tracks[1].items[0]
+    assert (item.status, item.length) == (Status.KEPT, 60) and "not split" in item.note
+
+
+def test_scene_change_under_a_dissolve_is_not_split():
+    # The event after the dissolve starts at group 295; the scene changes at
+    # 300, so its first piece (5 frames) would be shorter than the dissolve.
+    items = [grp(0, 0, 50, 100), grp(1, 50, 40, 205), dissolve(2, 80), grp(3, 80, 60, 295)]
+    iso = match.plan(scenes_reference(), Cut((track(0, items),))).tracks[1]
+    last = iso.items[-1]
+    assert (last.status, last.record_start, last.length) == (Status.FLAGGED, 80, 60)
+    assert "under a dissolve" in last.note
+    # Where the layout plays the same either side, the event stays whole.
+    same = reference(segments_iso=[seg(1, G, 0, 300, ISO), seg(2, G, 300, 700, ISO, 300)])
+    last = match.plan(same, Cut((track(0, items),))).tracks[1].items[-1]
+    assert (last.status, last.length) == (Status.BUILT, 60) and "not split" in last.note
+
+
 # --- pairing, extras, pin -------------------------------------------------------
 
 
@@ -231,6 +301,28 @@ def test_tracks_pair_by_channel_not_position():
     assert (p.tracks[0].name, p.tracks[0].cut_track) == ("MIX", 1)
     assert (p.tracks[1].name, p.tracks[1].cut_track) == ("ISO", 0)
     assert all(t.mode is Mode.REPAIR for t in p.tracks)
+
+
+def test_layout_tracks_without_multigroup_audio_are_the_cuts_track_of_that_name():
+    ref = Reference(
+        (
+            *reference().tracks,
+            RefTrack(2, "SFX", ()),
+            RefTrack(3, "SFX", ()),
+            RefTrack(4, "MUSIC", ()),
+        ),
+        ranges(G),
+    )
+    mix = track(0, [grp(0, 0, 50, 100)])
+    sfx = [track(n, [other(0, 0, 50, Material(f"sfx{n}", 1, 0))], name="SFX") for n in (1, 2)]
+    p = match.plan(ref, Cut((mix, *sfx)))
+    assert [(t.name, t.mode, t.cut_track) for t in p.tracks[2:]] == [
+        ("SFX", Mode.KEEP, 1),
+        ("SFX", Mode.KEEP, 2),
+        ("MUSIC", Mode.KEEP, None),
+    ]
+    assert [i.status for i in p.tracks[2].items] == [Status.KEPT_OTHER]
+    assert any("'MUSIC'" in w and "left empty" in w for w in p.warnings)
 
 
 def test_extra_tracks_kept_after_layout_and_empty_tracks_dropped():
@@ -364,6 +456,34 @@ def test_picture_keeps_the_editors_camera_angle():
     v1 = CutTrack(0, "", (pic(0, 0, 50, Material("cam2", 1, 100), 6, G, 100),), 50, kind="picture")
     item = match.plan(picture_reference(), Cut((mix,), (v1,))).picture[0].items[0]
     assert item.status is Status.KEPT and item.channel == 6
+
+
+def test_picture_from_outside_the_group_keeps_the_cuts_camera():
+    # The layout plays camera 6; the cut used camera 1's clip directly.
+    ref = picture_reference()
+    ref = Reference(
+        ref.tracks,
+        ref.channel_ranges,
+        ref.group_names,
+        picture=(RefTrack(0, "", (seg(2, G, 0, 1000, Mapping(6, (1,))),)),),
+    )
+    mix = track(0, [grp(0, 0, 50, 100), grp(1, 50, 40, 200)])
+    v1 = CutTrack(0, "", (pic(0, 50, 40, Material("cam", 1, 200)),), 90, kind="picture")
+    v1 = CutTrack(
+        0, "", (CutItem(0, Kind.FILLER, 0, 50), replace_rec(v1.items[0], 50)), 90, kind="picture"
+    )
+    item = match.plan(ref, Cut((mix,), (v1,))).picture[0].items[1]
+    assert (item.status, item.src_start, item.channel) == (Status.CORRECTED, 200, 1)
+    assert "same camera" in item.note
+    # A camera the layout's group clip has no angle for is left alone.
+    ref = Reference(
+        ref.tracks,
+        ref.channel_ranges,
+        ref.group_names,
+        picture=(RefTrack(0, "", (seg(2, G, 0, 1000, Mapping(6, ())),)),),
+    )
+    item = match.plan(ref, Cut((mix,), (v1,))).picture[0].items[1]
+    assert item.status is Status.FLAGGED and "no angle" in item.note
 
 
 def test_picture_left_alone_when_reference_has_no_picture():

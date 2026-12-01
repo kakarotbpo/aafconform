@@ -38,7 +38,7 @@ def test_bridge_flow(pair, tmp_path):
     b = Bridge()
     assert b.describe(str(ref))["data"]["sequence"]["name"] == "MASTER LAYOUT"
     p = b.preview(str(ref), str(cut), "auto")
-    assert p["ok"] and p["data"]["totals"]["built"] == 10
+    assert p["ok"] and p["data"]["totals"]["built"] == 11
     out = tmp_path / "x" / "new.aaf"
     out.parent.mkdir()
     r = b.conform(str(ref), str(cut), str(out), "A1", True, False, False)

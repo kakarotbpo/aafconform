@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+from fractions import Fraction
 from pathlib import Path
 
 import aaf2
@@ -11,6 +12,7 @@ from aafconform import aafread, synthetic
 from aafconform.cli import main
 from aafconform.conform import ConformError, conform
 from aafconform.model import Kind, Mode, Status
+from aafconform.synthetic import ADR_PAN
 
 SAMPLES = Path(__file__).resolve().parent.parent / "samples"
 MASTER = SAMPLES / "CONFORM EXAMPLE MASTER LAYOUT.aaf"
@@ -67,19 +69,46 @@ def test_plan_on_synthetic_group(conformed):
         Status.FLAGGED,
         Status.FILLER,
     ]
-    assert [i.status for i in p.tracks[1].items] == [
-        Status.KEPT,
-        Status.CORRECTED,
-        Status.FILLER,
-    ]
+    mix_r = p.tracks[1].items
+    assert [i.status for i in mix_r] == [Status.CORRECTED, Status.CORRECTED, Status.FILLER]
+    assert mix_r[0].note == "unmuted, as in the layout"
     assert p.dropped == (3,)
+
+
+def _pan(slot) -> list:
+    """Per non-filler event of a track: its pan keyframes' values."""
+    pan = slot.segment
+    assert aafread.cls(pan) == "OperationGroup" and pan.operation.name == "Audio Pan"
+    (curve,) = list(pan.parameters)
+    keys = {
+        Fraction(pt["Time"].value) * pan.length: float(pt["Value"].value)
+        for pt in curve["PointList"].value
+    }
+    times = [Fraction(pt["Time"].value) for pt in curve["PointList"].value]
+    assert times == sorted(set(times)), "keyframes in time order"
+    clips = [
+        (c, start)
+        for _, c, start in aafread.components(pan.segments[0])
+        if aafread.cls(c) != "Transition"
+    ]
+    out = []
+    for n, (c, start) in enumerate(clips):
+        end = start + c.length
+        if n + 1 < len(clips):  # under a dissolve the keys stop where the next clip starts
+            end = min(end, clips[n + 1][1])
+        if aafread.cls(c) != "Filler":
+            out.append((keys.get(start), keys.get(end - 1)))
+    assert len(keys) == 2 * len(out), "a pair of keyframes per event, nothing else"
+    return out
 
 
 def test_written_tracks_and_events(conformed):
     _, out = conformed
     name, cut, slot_ids = _written(out)
     assert name == "EP101 v3 FIXED"  # named after the file: it's what Avid's bin shows
-    assert slot_ids == list(range(1, len(slot_ids) + 1))
+    # Numbered in order like Media Composer does; V1 and the empty V2 above it
+    # are one NestedScope slot that takes an id for each track.
+    assert slot_ids == [1, 2, 4, 5, 6, 7, 8]
     assert [t.name for t in cut.tracks] == ["MIX L", "MIX R", "ISO 1", "ISO 2", ""]
     assert all(t.length == 240 for t in cut.tracks)
 
@@ -100,28 +129,41 @@ def test_written_tracks_and_events(conformed):
     assert [i.src_start for i in mix if i.kind is Kind.GROUP] == [100, 200, 300, 400]
     assert mix[6].label == "clip 'ISO_2'"
 
-    iso1 = cut.tracks[2].items
-    assert [(i.kind, i.record_start, i.length) for i in iso1] == [
-        (Kind.GROUP, 0, 50),
-        (Kind.GROUP, 50, 40),
-        (Kind.TRANSITION, 80, 10),
-        (Kind.GROUP, 80, 60),
-        (Kind.GROUP, 140, 30),
-        (Kind.FILLER, 170, 30),
-        (Kind.GROUP, 200, 20),
-        (Kind.FILLER, 220, 20),
+    iso2 = cut.tracks[3].items
+    assert [(i.kind, i.record_start, i.length, i.src_start, i.muted) for i in iso2] == [
+        (Kind.GROUP, 0, 50, 100, False),
+        (Kind.GROUP, 50, 40, 200, False),
+        (Kind.TRANSITION, 80, 10, None, False),
+        # Split where the layout mutes ISO 2 (group frame 320)
+        (Kind.GROUP, 80, 20, 300, False),
+        (Kind.GROUP, 100, 40, 320, True),
+        (Kind.GROUP, 140, 30, 400, True),
+        (Kind.FILLER, 170, 30, None, False),
+        (Kind.GROUP, 200, 20, 500, True),
+        (Kind.FILLER, 220, 20, None, False),
     ]
-    assert {i.selected for i in iso1 if i.kind is Kind.GROUP} == {4}
-    assert all(i.effects == () for i in iso1), "gain must not be copied to built tracks"
+    assert {i.selected for i in iso2 if i.kind is Kind.GROUP} == {5}
+    assert all(i.effects == () for i in iso2), "gain must not be copied to built tracks"
     assert cut.tracks[4].items[0].label == "clip 'MUSIC'"
 
-    # Track-level pan stays on the mix tracks and is not copied to built ones.
-    assert [t.effects for t in cut.tracks] == [("Audio Pan",), ("Audio Pan",), (), (), ()]
     mix_r = cut.tracks[1].items
-    assert [(i.kind, i.selected, i.src_start) for i in mix_r[:2]] == [
-        (Kind.GROUP, 3, 100),
-        (Kind.GROUP, 3, 200),
+    assert [(i.kind, i.selected, i.src_start, i.muted) for i in mix_r[:2]] == [
+        (Kind.GROUP, 3, 100, False),
+        (Kind.GROUP, 3, 200, False),
     ]
+
+
+def test_pan_follows_the_layout_and_kept_clips_keep_theirs(conformed):
+    _, out = conformed
+    with aaf2.open(str(out), "r") as f:
+        slots = aafread.sound_slots(aafread.pick_sequence(f))
+        # MIX L: the layout's hard left for its events; the ADR keeps its own
+        # pan and so does the flagged clip left as it was.
+        assert _pan(slots[0]) == [(0.0, 0.0)] * 4 + [(ADR_PAN, ADR_PAN), (0.5, 0.5)]
+        assert _pan(slots[1]) == [(1.0, 1.0)] * 2
+        assert _pan(slots[2]) == [(0.25, 0.25)] * 5
+        assert _pan(slots[3]) == [(0.75, 0.75)] * 6
+        assert aafread.cls(slots[4].segment) == "Sequence"  # music: no pan before, none now
 
 
 def test_picture_master_clip_corrected_with_effect_kept(conformed):
@@ -132,6 +174,7 @@ def test_picture_master_clip_corrected_with_effect_kept(conformed):
     assert (v1.items[1].src_start, v1.items[1].channel) == (200, 1)
     assert "in sync" in v1.items[1].note
     _, cut, _ = _written(out)
+    assert [t.is_empty for t in cut.picture] == [False, True]
     got = cut.picture[0].items
     assert [(i.kind, i.record_start, i.length) for i in got] == [
         (Kind.GROUP, 0, 50),
@@ -141,26 +184,40 @@ def test_picture_master_clip_corrected_with_effect_kept(conformed):
     assert got[1].effects == ("PaintResize_v2",)
     assert got[1].src_start == 200
     with aaf2.open(str(out), "r") as f:
-        v = aafread.picture_slots(aafread.pick_sequence(f))[0].segment.components[1]
+        tracks = aafread.picture_tracks(aafread.pick_sequence(f))
+        v = aafread.picture_segment(*tracks[0]).components[1]
         assert v.operation.name == "PaintResize_v2"
         sel = v.segments[0].components[0]
         assert aafread.cls(sel) == "Selector"
+        # The camera the cut showed (CAM, channel 1), though the layout plays
+        # CAM2: the other angle stays switchable.
         spatial = sel["Selected"].value
         assert spatial.operation.name == "SpatialAdapter" and spatial.length == 40
         clip = aafread.selector_clip(spatial)
         assert (clip.slot_id, clip.start, clip.length) == (1, 200, 40)
+        alternates = [aafread.selector_clip(a).slot_id for a in sel["Alternates"].value]
+        assert alternates == [6]
+        assert aafread.attributes(sel, "ComponentAttributeList") == {"_AAF_SELECTED": 0}
 
 
 def test_built_selectors_carry_layout_alternates(conformed):
     _, out = conformed
     with aaf2.open(str(out), "r") as f:
         comp = aafread.pick_sequence(f)
-        iso2 = aafread.sound_slots(comp)[3]
-        sel = iso2.segment.components[0]
+        iso2, _ = aafread.track_sequence(aafread.sound_slots(comp)[3])
+        sel = iso2.components[0]
         assert sel["Selected"].value.slot_id == 5
         assert [a.slot_id for a in sel["Alternates"].value] == [2, 4]
         attrs = aafread.attributes(sel, "ComponentAttributeList")
         assert attrs == {"_AAF_SELECTED": 2}
+        # Muted after the scene change, the way Avid writes a muted clip.
+        muted = iso2.components[4]
+        assert aafread.attributes(muted, "ComponentAttributeList") == {
+            "_DISABLE_CLIP_FLAG": 1,
+            "_AAF_SELECTED": 0,
+        }
+        assert aafread.cls(muted["Selected"].value) == "Filler"
+        assert muted["Selected"].value.length == 40
 
 
 def test_output_must_be_new(group_files, tmp_path):
@@ -320,3 +377,63 @@ def test_real_edge_cases(tmp_path):
     layout = _layout(out, r.output_name)
     # V1 untouched: its edit points differ from the audio (split edits).
     assert [e[0] for e in layout[1][3]] == [80, 207, 124, 90]
+
+
+# A production cut (episode scene) and the editor's own manual conform of it,
+# done in Media Composer. Its iso tracks are muted per scene in the master
+# layout, its clips panned per track, and it has ten video tracks.
+ISSUES = SAMPLES / "Issues_31-11-2026"
+_SKIP = {"MobID", "LastModified", "CreationTime"}
+
+
+def _tree(value):
+    """An AAF object as plain nested data, definitions included, ids left out."""
+    if hasattr(value, "classdef"):
+        props = sorted((k, _tree(value[k].value)) for k in value.keys() if k not in _SKIP)
+        return (aafread.cls(value), tuple(props))
+    if isinstance(value, list | tuple):
+        return tuple(_tree(v) for v in value)
+    return repr(value)
+
+
+def _angles_in_order(sel):
+    """A group Selector's channels in Avid's order, whichever one it plays."""
+    choices = [sel["Selected"].value, *sel["Alternates"].value]
+    order = choices[1:]
+    order.insert(aafread.attributes(sel, "ComponentAttributeList")["_AAF_SELECTED"], choices[0])
+    rest = {k: _tree(sel[k].value) for k in sel.keys() if k not in ("Selected", "Alternates")}
+    rest.pop("ComponentAttributeList")
+    return [_tree(c) for c in order], rest
+
+
+@pytest.mark.skipif(not (ISSUES / "CUT2.aaf").exists(), reason="production samples not present")
+def test_real_production_cut_matches_the_editors_manual_conform(tmp_path):
+    out = tmp_path / "CUT CONFORMED.aaf"
+    r = conform(ISSUES / "MASTER.aaf", ISSUES / "CUT.aaf", out)
+    assert not r.plan.flagged
+    with aaf2.open(str(out), "r") as f, aaf2.open(str(ISSUES / "CUT2.aaf"), "r") as g:
+        got, want = aafread.pick_sequence(f), aafread.pick_sequence(g)
+        assert [s.slot_id for s in got.slots] == [s.slot_id for s in want.slots]
+        for k in got.keys():
+            if k not in ("Slots", "MobID", "Name", "LastModified", "CreationTime"):
+                assert _tree(got[k].value) == _tree(want[k].value), k
+        for a, b in zip(got.slots, want.slots, strict=True):
+            if a.media_kind != "Picture":
+                # Every audio event, mute and pan keyframe as the editor made them.
+                assert _tree(a) == _tree(b), f"slot {a.slot_id} {a.name}"
+                continue
+            # V1: the editor's manual conform switched to the layout's camera;
+            # the app keeps the camera the cut showed (as agreed), so the angle
+            # played differs and everything else is the same.
+            (got_v1, scope), (want_v1, _) = (
+                aafread.picture_tracks(got)[0],
+                aafread.picture_tracks(want)[0],
+            )
+            got_seq, want_seq = (
+                aafread.picture_segment(got_v1, scope),
+                aafread.picture_segment(want_v1, 0),
+            )
+            assert len(got_seq.components) == len(want_seq.components)
+            for x, y in zip(got_seq.components, want_seq.components, strict=True):
+                assert _angles_in_order(x) == _angles_in_order(y)
+                assert aafread.selector_clip(x["Selected"].value).slot_id == 1  # the cut's camera
