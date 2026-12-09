@@ -12,6 +12,7 @@ from aafconform.model import (
     Mapping,
     Material,
     Mode,
+    Mutes,
     Reference,
     RefSegment,
     RefTrack,
@@ -134,12 +135,19 @@ def test_master_clip_used_directly_is_corrected_by_material():
     assert (item.group, item.src_start, item.channel) == (G, 300, 2)
 
 
-def test_material_from_another_channel_is_flagged_not_swapped():
-    wrong = other(1, 50, 20, Material("iso", 1, 500), label="clip 'ISO'")
-    cut = Cut((track(0, [grp(0, 0, 50, 100), wrong]),))
+def test_material_from_another_channel_is_swapped_on_its_own_channel():
+    # The editor put the iso file on the mix track: that audio stays, now
+    # from the multigroup.
+    iso = other(1, 50, 20, Material("iso", 1, 500), label="clip 'ISO'")
+    cut = Cut((track(0, [grp(0, 0, 50, 100), iso]),))
     item = match.plan(reference(), cut).tracks[0].items[1]
-    assert item.status is Status.FLAGGED
-    assert "channel 4" in item.note
+    assert (item.status, item.group, item.src_start, item.channel) == (
+        Status.CORRECTED,
+        G,
+        500,
+        4,
+    )
+    assert "on the same channel (4; the layout plays 2 here)" in item.note
 
 
 def test_unrelated_material_is_kept_as_other():
@@ -157,12 +165,29 @@ def test_same_material_via_another_multigroup_is_corrected():
     assert (item.group, item.src_start) == (G, 100)
 
 
-def test_unknown_multigroup_with_unknown_material_is_flagged():
+def test_a_multigroup_the_master_doesnt_use_is_left_as_is():
     foreign = CutItem(1, Kind.GROUP, 50, 30, "group clip", H, 100, 2, Material("other", 1, 0))
     cut = Cut((track(0, [grp(0, 0, 50, 100), foreign]),))
-    item = match.plan(reference(), cut).tracks[0].items[1]
-    assert item.status is Status.FLAGGED
-    assert "not in the reference" in item.note
+    p = match.plan(reference(), cut)
+    item = p.tracks[0].items[1]
+    assert item.status is Status.KEPT_OTHER and not p.flagged
+    assert "master layout doesn't use" in item.note
+    # A built track has nothing there, as for other material on the pin.
+    assert p.tracks[1].items[1].status is Status.FILLER
+
+
+def test_a_disabled_picture_clip_is_swapped_and_stays_disabled():
+    cam = other(1, 50, 20, Material("cam", 1, 200), label="clip 'CAM'", muted=True)
+    ref = Reference(
+        reference().tracks,
+        (*ranges(G), GroupChannelRange(G, 1, 0, 1000, Material("cam", 1, 0))),
+        picture=(RefTrack(0, "", (seg(5, G, 0, 1000, Mapping(1)),)),),
+    )
+    v1 = CutTrack(0, "", (grp(0, 0, 50, 100, selected=1), cam), 70, kind="picture")
+    cut = Cut((track(0, [grp(0, 0, 70, 100)]),), picture=(v1,))
+    for mutes in Mutes:  # disabling picture is an edit, whatever the setting
+        item = match.plan(ref, cut, mutes=mutes).picture[0].items[1]
+        assert (item.status, item.channel, item.muted) == (Status.CORRECTED, 1, True)
 
 
 def test_speed_change_is_flagged_and_left_alone():
@@ -243,10 +268,10 @@ def test_built_event_across_a_scene_change_is_split_and_muted_after_it():
     assert [i.ref_record for i in iso.items] == [100, 280, 300]
 
 
-def test_kept_event_takes_the_layouts_mute():
+def test_kept_event_takes_the_layouts_mute_with_layout_mutes():
     a1 = track(0, [grp(0, 0, 50, 100)])
     iso = track(1, [grp(0, 0, 50, 100, selected=4), grp(1, 50, 40, 400, selected=4)])
-    items = match.plan(scenes_reference(), Cut((a1, iso))).tracks[1].items
+    items = match.plan(scenes_reference(), Cut((a1, iso)), mutes=Mutes.LAYOUT).tracks[1].items
     assert [(i.status, i.muted) for i in items] == [
         (Status.KEPT, False),
         (Status.CORRECTED, True),
@@ -254,9 +279,9 @@ def test_kept_event_takes_the_layouts_mute():
     assert items[1].note == "muted, as in the layout"
 
 
-def test_muted_event_unmuted_where_the_layout_plays_it():
+def test_muted_event_unmuted_where_the_layout_plays_it_with_layout_mutes():
     a1 = track(0, [grp(0, 0, 50, 100, muted=True)])
-    item = match.plan(reference(), Cut((a1,))).tracks[0].items[0]
+    item = match.plan(reference(), Cut((a1,)), mutes=Mutes.LAYOUT).tracks[0].items[0]
     assert (item.status, item.muted, item.note) == (
         Status.CORRECTED,
         False,
@@ -264,15 +289,88 @@ def test_muted_event_unmuted_where_the_layout_plays_it():
     )
 
 
+def test_events_keep_the_cuts_mutes_by_default():
+    a1 = track(0, [grp(0, 0, 50, 100, muted=True)])
+    iso = track(
+        1,
+        [
+            grp(0, 0, 50, 100, selected=4),  # the layout plays it unmuted
+            grp(1, 50, 40, 400, selected=4),  # the layout mutes it
+            other(2, 90, 20, Material("iso", 1, 600), muted=True),  # the iso file, muted
+        ],
+    )
+    p = match.plan(scenes_reference(), Cut((a1, iso)))
+    assert p.mutes is Mutes.CUT
+    assert [(i.status, i.muted, i.note) for i in p.tracks[0].items] == [(Status.KEPT, True, "")]
+    got = [(i.status, i.muted) for i in p.tracks[1].items]
+    assert got == [(Status.KEPT, False), (Status.KEPT, False), (Status.CORRECTED, True)]
+
+
+def test_an_event_isnt_split_where_only_the_layouts_mute_changes_by_default():
+    # The scene change at group 300 only mutes the iso: with the cut's mutes
+    # kept, a through-edit there would be for nothing.
+    a1 = track(0, [grp(0, 0, 60, 280)])
+    iso = track(1, [grp(0, 0, 60, 280, selected=4)])
+    items = match.plan(scenes_reference(), Cut((a1, iso))).tracks[1].items
+    assert [(i.status, i.length, i.muted, i.note) for i in items] == [(Status.KEPT, 60, False, "")]
+    split = match.plan(scenes_reference(), Cut((a1, iso)), mutes=Mutes.LAYOUT).tracks[1]
+    assert [(i.length, i.muted) for i in split.items] == [(20, False), (40, True)]
+
+
+def test_a_track_the_layout_leaves_empty_plays_the_channel_the_cut_plays_on_it():
+    # The layout has no mix (its MIX track is empty); the cut's MIX track has
+    # the mix file used directly, muted. It becomes the group's mix channel,
+    # on the layout's own group clips, mute kept.
+    iso = RefTrack(1, "ISO", (seg(1, G, 0, 1000, ISO),))
+    ref = Reference((RefTrack(0, "MIX", ()), iso), ranges(G), {G: "SCENE_1"})
+    mix = track(
+        0,
+        [
+            other(0, 0, 50, Material("mix", 1, 100), muted=True),
+            other(1, 50, 30, Material("adr", 1, 0)),
+            other(2, 80, 20, Material("mix", 1, 400)),
+        ],
+        name="MIX",
+    )
+    pin = track(1, [grp(0, 0, 100, 100, selected=4)], name="ISO")
+    p = match.plan(ref, Cut((mix, pin)))
+    t = p.tracks[0]
+    assert (t.name, t.mode, t.cut_track, t.inferred) == ("MIX", Mode.REPAIR, 0, True)
+    got = [(i.status, i.channel, i.src_start, i.muted, i.ref_key) for i in t.items]
+    assert got == [
+        (Status.CORRECTED, 2, 100, True, 1),
+        (Status.KEPT_OTHER, None, None, False, None),
+        (Status.CORRECTED, 2, 400, False, 1),
+    ]
+    # The layout's mutes don't apply to a track it leaves empty.
+    with_layout = match.plan(ref, Cut((mix, pin)), mutes=Mutes.LAYOUT).tracks[0]
+    assert [i.muted for i in with_layout.items] == [True, False, False]
+
+
+def test_a_track_the_layout_leaves_empty_stays_as_is_without_group_audio():
+    ref = Reference(
+        (RefTrack(0, "SFX", ()), RefTrack(1, "ISO", (seg(1, G, 0, 1000, ISO),))), ranges(G)
+    )
+    sfx = track(0, [other(0, 0, 50, Material("sfx", 1, 0))], name="SFX")
+    pin = track(1, [grp(0, 0, 50, 100, selected=4)], name="ISO")
+    t = match.plan(ref, Cut((sfx, pin))).tracks[0]
+    assert (t.mode, t.inferred, [i.status for i in t.items]) == (
+        Mode.KEEP,
+        False,
+        [Status.KEPT_OTHER],
+    )
+
+
 def test_keyframed_effect_across_a_scene_change_is_not_split():
     a1 = track(0, [grp(0, 0, 50, 100)])
     gain = grp(0, 0, 60, 280, selected=4, effects=("Audio Gain",), keyframed=True)
     # The mapping (mute) changes inside it: splitting would cut the keyframes.
-    item = match.plan(scenes_reference(), Cut((a1, track(1, [gain])))).tracks[1].items[0]
+    cut = Cut((a1, track(1, [gain])))
+    item = match.plan(scenes_reference(), cut, mutes=Mutes.LAYOUT).tracks[1].items[0]
     assert item.status is Status.FLAGGED and "keyframes" in item.note
     # Same mapping either side: kept whole, noted.
     same = reference(segments_iso=[seg(1, G, 0, 300, ISO), seg(2, G, 300, 700, ISO, 300)])
-    item = match.plan(same, Cut((a1, track(1, [gain])))).tracks[1].items[0]
+    item = match.plan(same, Cut((a1, track(1, [gain]))), mutes=Mutes.LAYOUT).tracks[1].items[0]
     assert (item.status, item.length) == (Status.KEPT, 60) and "not split" in item.note
 
 

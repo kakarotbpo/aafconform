@@ -10,6 +10,7 @@ renumbering made it crash on import.
 
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
 from fractions import Fraction
 
 from aaf2.mobid import MobID
@@ -41,11 +42,10 @@ PAN = "Audio Pan"
 def _selector(f, ref_sel, src_start: int, length: int, channel: int | None = None):
     """A copy of the reference Selector, retimed to this event, playing `channel`.
 
-    Picture Selectors hold SpatialAdapter -> Sequence -> SourceClip chains, and
-    a muted event is a Selector playing filler around the group Selector, so
+    Picture Selectors hold SpatialAdapter -> Sequence -> SourceClip chains, so
     every timed object inside is retimed, not only the direct clips.
     """
-    sel = ref_sel.copy(root=f)
+    sel = ref_sel.copy() if ref_sel.root is f else ref_sel.copy(root=f)
     if channel is not None:
         _select(sel, channel)
     for obj, _ in sel.walk_references():
@@ -83,31 +83,54 @@ def _copy_without(obj, name: str, root=None):
 def _select(sel, channel: int) -> None:
     """Make a group Selector play another of its channels (camera angle).
 
-    Avid keeps the group's channels in one order: `_AAF_SELECTED` is the
-    index of the played one, `Selected` is that channel and `Alternates` the
-    rest in order.
+    Avid keeps the group's channels in one order, ascending: `_AAF_SELECTED`
+    is the index of the played one, `Selected` is that channel and
+    `Alternates` the rest in order. Media Composer only lists the channels the
+    layout's tracks play, so a sound channel it doesn't list (a mix the
+    layout leaves empty) is added, made like the others.
     """
-    live = muted_clip(sel)
-    live = sel if live is None else live
-    choices = [live["Selected"].value, *list(live["Alternates"].value or [])]
+    choices = [sel["Selected"].value, *list(sel["Alternates"].value or [])]
     slots = [getattr(selector_clip(c), "slot_id", None) for c in choices]
     if slots[0] == channel:
         return
     tag = (
-        next((t for t in live["ComponentAttributeList"].value if t.name == SELECTED), None)
-        if "ComponentAttributeList" in live.keys()
+        next((t for t in sel["ComponentAttributeList"].value if t.name == SELECTED), None)
+        if "ComponentAttributeList" in sel.keys()
         else None
     )
-    if tag is None or channel not in slots:
+    if tag is None:
         raise WriteError(f"can't switch the group clip to channel {channel}")
     order = choices[1:]
     order.insert(int(tag.value), choices[0])
+    if channel not in slots:
+        if cls(choices[0]) != "SourceClip":  # picture: angles come with their framing
+            raise WriteError(f"the group clip has no angle for channel {channel}")
+        added = choices[0].copy()
+        added.slot_id = channel
+        k = sum(1 for c in order if (getattr(selector_clip(c), "slot_id", 0) or 0) < channel)
+        order.insert(k, added)
     k = [getattr(selector_clip(c), "slot_id", None) for c in order].index(channel)
     picked = order[k].copy()
     others = [c.copy() for n, c in enumerate(order) if n != k]
-    live["Selected"].value = picked
-    live["Alternates"].value = others
+    sel["Selected"].value = picked
+    sel["Alternates"].value = others
     tag.encode_value(k, tag.value_typedef.auid)
+
+
+DISABLE = "_DISABLE_CLIP_FLAG"
+
+
+def _mute(f, node, kind: str):
+    """Avid's clip mute around `node`: a Selector playing filler, `node` its
+    only alternate, flagged disabled (see aafread.muted_clip)."""
+    sel = f.create.Selector(media_kind=kind, length=node.length)
+    filler = f.create.Filler(kind, node.length)
+    sel["Selected"].value = filler
+    sel["Alternates"].value = [node]
+    for name in (DISABLE, SELECTED):
+        tag = f.create.TaggedValue(name, 1 if name == DISABLE else 0)
+        sel["ComponentAttributeList"].append(tag)
+    return sel
 
 
 def _ensure_mob(f, ref_f, mob_id, seen: set) -> None:
@@ -148,8 +171,11 @@ def _rewrap(comp, new, length: int):
     """A copy of cut component `comp` with its clip or Selector swapped for `new`.
 
     The effects around it (Audio Gain, Resize ...) stay, retimed to `length`.
-    The clip's own framing (SpatialAdapter) goes with the clip.
+    The clip's own framing (SpatialAdapter) goes with the clip, and its mute
+    is left out: whether the event is muted is the caller's to say.
     """
+    while muted_clip(comp) is not None:  # Media Composer puts the mute outermost
+        comp = muted_clip(comp)
     top = comp.copy()
     chain = []  # wrappers from the top down
     holder = None
@@ -205,6 +231,8 @@ def _events(f, src_seq, track: OutTrack, ref_selectors, effects: bool):
             new = _selector(f, sel, item.src_start, item.length, item.channel)
             if effects and item.cut_index is not None:
                 new = _rewrap(comps[item.cut_index], new, item.length)
+            if item.muted:
+                new = _mute(f, new, kind)
         elif item.cut_index is not None:
             new = comps[item.cut_index].copy()
         else:
@@ -235,45 +263,59 @@ def _pan_of(slot):
     return None
 
 
+class _Curve:
+    """One keyframed parameter: its keys' frames (sorted) and points."""
+
+    def __init__(self, keys: list) -> None:
+        keys = sorted(keys, key=lambda k: k[0])
+        self.times = [t for t, _ in keys]
+        self.points = [pt for _, pt in keys]
+        self.values = [pt["Value"].value for pt in self.points]
+
+
 def _curves(pan) -> dict:
-    """Parameter definition id -> [(frame, point)] for each keyframed parameter."""
+    """Parameter definition id -> _Curve for each keyframed parameter."""
     out = {}
     length = pan.length
     for p in pan.parameters:
         if cls(p) != "VaryingValue":
             continue
-        pts = [(Fraction(pt["Time"].value) * length, pt) for pt in p["PointList"].value]
-        out[str(p["Definition"].value)] = sorted(pts, key=lambda x: x[0])
+        keys = [(Fraction(pt["Time"].value) * length, pt) for pt in p["PointList"].value]
+        out[str(p["Definition"].value)] = _Curve(keys)
     return out
 
 
-def _value_at(pts, frame):
+def _value_at(c: _Curve, frame):
     """(raw value, the point it is taken from or interpolated after)."""
-    if frame <= pts[0][0]:
-        return pts[0][1]["Value"].value, pts[0][1]
-    for (t0, p0), (t1, p1) in zip(pts, pts[1:], strict=False):
-        if t0 <= frame <= t1:
-            v0, v1 = p0["Value"].value, p1["Value"].value
-            if frame == t0 or v0 == v1:
-                return v0, p0
-            if frame == t1:
-                return v1, p1
-            v = Fraction(v0) + (Fraction(v1) - Fraction(v0)) * (frame - t0) / (t1 - t0)
-            return AAFRational(v.limit_denominator(2**31 - 1)), p0  # stored as int32s
-    return pts[-1][1]["Value"].value, pts[-1][1]
+    j = bisect_left(c.times, frame)  # the first key at or after `frame`
+    if j == 0:
+        return c.values[0], c.points[0]
+    if j == len(c.times):
+        return c.values[-1], c.points[-1]
+    t0, t1 = c.times[j - 1], c.times[j]
+    v0, v1 = c.values[j - 1], c.values[j]
+    if v0 == v1:
+        return v0, c.points[j - 1]
+    if frame == t1:
+        return v1, c.points[j]
+    v = Fraction(v0) + (Fraction(v1) - Fraction(v0)) * (frame - t0) / (t1 - t0)
+    return AAFRational(v.limit_denominator(2**31 - 1)), c.points[j - 1]  # stored as int32s
 
 
-def _slice(pts, start: int, length: int) -> list:
+def _slice(c: _Curve, start: int, length: int) -> list:
     """The curve over [start, start + length - 1]: [(offset, raw value, point)].
 
     Keyframes inside are kept; the ends get one interpolated if there is none.
+    Like Media Composer, a clip always has a key on its first and its last
+    frame, so a 1-frame clip has two keys on the same frame.
     """
     last = start + length - 1
-    out = [(t - start, pt["Value"].value, pt) for t, pt in pts if start <= t <= last]
+    lo, hi = bisect_left(c.times, start), bisect_right(c.times, last)
+    out = [(c.times[k] - start, c.values[k], c.points[k]) for k in range(lo, hi)]
     if not out or out[0][0] != 0:
-        out.insert(0, (0, *_value_at(pts, start)))
-    if length > 1 and out[-1][0] != length - 1:
-        out.append((length - 1, *_value_at(pts, last)))
+        out.insert(0, (0, *_value_at(c, start)))
+    if len(out) == 1 or out[-1][0] != length - 1:
+        out.append((length - 1, *_value_at(c, last)))
     return out
 
 
@@ -283,9 +325,10 @@ def _pan_sources(t: OutTrack, ref_pan, cut_pan) -> list:
     Events from the layout take the layout's pan there; events kept from the
     cut (ADR and so on) keep their own. Where the layout track has no pan
     (Avid's default) but the track still needs one for kept events, events from
-    the layout keep the cut's pan rather than get an invented value.
+    the layout keep the cut's pan rather than get an invented value. A track
+    the layout leaves empty (OutTrack.inferred) has the cut's pan throughout.
     """
-    ref_curves = _curves(ref_pan) if ref_pan is not None else None
+    ref_curves = _curves(ref_pan) if ref_pan is not None and not t.inferred else None
     cut_curves = _curves(cut_pan) if cut_pan is not None and t.mode is Mode.REPAIR else None
     out = []
     unset = []  # events from the layout, which has no pan
@@ -300,7 +343,7 @@ def _pan_sources(t: OutTrack, ref_pan, cut_pan) -> list:
             out.append((cut_curves, item.record_start))
         else:
             out.append(None)
-    if cut_curves and any(s is not None for s in out):
+    if cut_curves and (t.inferred or any(s is not None for s in out)):
         for n in unset:
             out[n] = (cut_curves, t.items[n].record_start)
     return out
@@ -340,7 +383,7 @@ def _pan(f, template, seq, t: OutTrack, sources):
                 continue
             for offset, value, like in _slice(src[0][key], src[1], span):
                 frame = item.record_start + offset
-                if frame <= last:
+                if frame < last:  # equal is fine: a 1-frame clip's two keys
                     raise WriteError(f"pan keyframes out of order on track '{t.name}'")
                 last = frame
                 pt = like.copy(root=f) if like.root is not f else like.copy()
@@ -444,6 +487,22 @@ def _set_track_sequence(slot, seq) -> None:
         seg = inner
 
 
+class _Local(dict):
+    """The reference's Selectors, each copied into `f` the first time it is used.
+
+    Copying across files is the slow part of a conform; later copies of a
+    Selector are made from the one already in `f`.
+    """
+
+    def __init__(self, f, selectors: dict) -> None:
+        super().__init__()
+        self._f, self._selectors = f, selectors
+
+    def __missing__(self, key):
+        self[key] = self._selectors[key].copy(root=self._f)
+        return self[key]
+
+
 def write(f, comp, plan: Plan, rcomp, ref_selectors, name: str) -> object:
     """Rebuild `comp` in file `f` (opened 'rw') per the plan, as a new sequence
     called `name`. `rcomp` is the reference sequence. Returns the new one."""
@@ -454,6 +513,7 @@ def write(f, comp, plan: Plan, rcomp, ref_selectors, name: str) -> object:
         if i.ref_key is not None and i.status in (Status.BUILT, Status.CORRECTED, Status.KEPT)
     }
     _ensure_groups(f, rcomp.root, groups)
+    ref_selectors = _Local(f, ref_selectors)
 
     picture = _picture(f, comp, plan, ref_selectors)
     cut_sound = sound_slots(comp)

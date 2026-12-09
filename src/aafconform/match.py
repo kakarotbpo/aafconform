@@ -10,17 +10,29 @@ Rules (agreed with the editor):
   corrected, and only when the same material is found in a reference group.
 - Reference tracks the cut lacks are built on the pin track's edit points, so
   split edits stay split. Audio dissolves are copied; gain is not.
-- What a group event plays comes from the layout where it sits: the channel,
-  whether the clip is muted (master layouts mute the isos of contributors who
-  aren't in a scene) and its pan. Where the layout changes inside an event (a
-  new scene), the event is split there.
+- What a group event plays comes from the layout where it sits: the channel
+  and its pan. Where the layout's channel changes inside an event (a new
+  scene), the event is split there.
+- Mutes: by default an event the cut already has keeps the cut's mute; with
+  Mutes.LAYOUT it is muted as in the layout (master layouts mute the isos of
+  contributors who aren't in a scene), split where that changes too. Events
+  built from the layout are muted as in the layout.
 - Layout tracks without multigroup audio (music, SFX, effects) are the cut's
-  track of the same name, as it is. Cut tracks the layout doesn't have are
-  kept after the layout's tracks. Empty cut tracks are dropped.
+  track of the same name, as it is. When that track plays multigroup audio (a
+  mix the layout leaves empty), its events are switched to the multigroup on
+  the channel they play, mutes and pan their own. Cut tracks the layout
+  doesn't have are kept after the layout's tracks. Empty cut tracks are
+  dropped.
+- Audio cut in from outside the multigroup (linked audio, a master clip) is
+  swapped for the multigroup when it is provably the same material, on the
+  channel it plays: the editor chose that audio, even where the layout plays
+  another channel on this track.
 - Picture tracks are repaired in place: multigroup events are kept whatever
   camera angle they play (that is an editorial choice), and footage used
   outside the multigroup is swapped for the multigroup when it is provably the
-  same picture. Effects on the event stay.
+  same picture. Effects and the clip's mute (disabled) on the event stay.
+- Group clips from a multigroup the master layout doesn't use, with material
+  not found in it, are left as they are: not the conform's business.
 - When the same material sits in more than one place in the reference, the
   only place in sync with the cut's multigroup events at that time wins.
 - Anything that can't be conformed safely is flagged, never guessed.
@@ -28,6 +40,7 @@ Rules (agreed with the editor):
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass, replace
 
 from .model import (
@@ -37,6 +50,7 @@ from .model import (
     Kind,
     Mapping,
     Mode,
+    Mutes,
     OutItem,
     OutTrack,
     Plan,
@@ -134,6 +148,8 @@ def locate_material(ref: Reference, item: CutItem) -> list[tuple[str, int, int]]
 
 
 NOT_GROUP = "not multigroup material"
+NOT_IN_REFERENCE = "a multigroup the master layout doesn't use"
+LEFT_ALONE = (NOT_GROUP, NOT_IN_REFERENCE)  # left as they are, not flagged
 
 # (group, src_start - record_start) of the cut's own multigroup events.
 Sync = frozenset[tuple[str, int]]
@@ -178,9 +194,7 @@ def target_for(
 
     hits = locate_material(ref, item)
     if not hits:
-        if item.kind is Kind.GROUP:
-            return f"{group_name(ref, item.group)} is not in the reference"
-        return NOT_GROUP
+        return NOT_IN_REFERENCE if item.kind is Kind.GROUP else NOT_GROUP
     options = []
     reasons = []
     for g, ch, pos in hits:
@@ -268,12 +282,17 @@ def repair(
     ctrack: CutTrack,
     sync: SyncIndex = (),
     editorial: bool = False,
+    mutes: Mutes = Mutes.CUT,
 ) -> OutTrack:
     """Keep a cut track, making its multigroup events play what the layout plays.
 
     With `editorial` (picture), the channel a multigroup event plays is the
-    editor's choice of camera and is never changed.
+    editor's choice of camera and is never changed. An inferred layout track
+    has no mutes of its own, so the cut's always stay.
     """
+    # Disabling a picture clip is an edit; a layout track left empty has no
+    # mutes of its own.
+    keep_mute = mutes is Mutes.CUT or rtrack.inferred or editorial
     out = []
     for it in ctrack.items:
         base = dict(record_start=it.record_start, length=it.length, cut_index=it.index)
@@ -283,13 +302,12 @@ def repair(
         if it.kind is Kind.TRANSITION:
             out.append(OutItem(Status.TRANSITION, **base))
             continue
+        as_is = dict(base, muted=it.muted)  # left as it is, mute and all
         if it.timing_change:
-            out.append(OutItem(Status.FLAGGED, note="speed change or timewarp: left as is", **base))
+            note = "speed change or timewarp: left as is"
+            out.append(OutItem(Status.FLAGGED, note=note, **as_is))
             continue
         direct = it.kind is Kind.GROUP and it.group in ref.groups
-        if editorial and it.muted and not direct:
-            out.append(OutItem(Status.FLAGGED, note=f"{it.label}: disabled: left as is", **base))
-            continue
         if direct and editorial:
             out.append(
                 OutItem(
@@ -306,29 +324,61 @@ def repair(
         # the same material as what this track plays in a reference group.
         t = target_for(ref, rtrack, it, sync_at(sync, it))
         if isinstance(t, str):
-            if it.kind is Kind.OTHER and t == NOT_GROUP:
-                out.append(OutItem(Status.KEPT_OTHER, note=it.label, **base))
+            if t in LEFT_ALONE:
+                note = it.label if t == NOT_GROUP else f"{it.label}: {t}"
+                out.append(OutItem(Status.KEPT_OTHER, note=note, **as_is))
             elif direct:
-                out.append(OutItem(Status.FLAGGED, note=f"{t}: left as is", **base))
+                out.append(OutItem(Status.FLAGGED, note=f"{t}: left as is", **as_is))
             else:
-                out.append(OutItem(Status.FLAGGED, note=f"{it.label}: {t}: left as is", **base))
+                out.append(OutItem(Status.FLAGGED, note=f"{it.label}: {t}: left as is", **as_is))
             continue
         # Picture keeps the camera the cut showed, switchable now that it is
-        # the multigroup; audio must be the channel this track plays.
-        wrong = [p for p in t if p.channel not in _choices(p.seg.mapping, editorial)]
-        if not direct and wrong:
-            note = _other_channel(ref, it, wrong[0], editorial)
-            out.append(OutItem(Status.FLAGGED, note=note, **base))
+        # the multigroup; it can only be one the layout's group clip has (an
+        # angle comes with its framing). A sound channel can always be added.
+        wrong = [
+            p for p in t if p.channel not in (p.seg.mapping.selected, *p.seg.mapping.alternates)
+        ]
+        if not direct and editorial and wrong:
+            note = _no_angle(ref, it, wrong[0])
+            out.append(OutItem(Status.FLAGGED, note=note, **as_is))
             continue
+        if keep_mute:
+            t = _join_mute_only(t)
         t = _unsplit_if_needed(t, it, ctrack.items)
         if isinstance(t, str):
-            out.append(OutItem(Status.FLAGGED, note=f"{t}: left as is", **base))
+            out.append(OutItem(Status.FLAGGED, note=f"{t}: left as is", **as_is))
             continue
-        out.extend(_repaired(it, p, direct, editorial) for p in t)
+        out.extend(_repaired(it, p, direct, editorial, keep_mute) for p in t)
     name = ctrack.name if editorial else rtrack.name
     return OutTrack(
-        name, Mode.REPAIR, ctrack.index, rtrack.index, tuple(out), ctrack.length, ctrack.kind
+        name,
+        Mode.REPAIR,
+        ctrack.index,
+        rtrack.index,
+        tuple(out),
+        ctrack.length,
+        ctrack.kind,
+        inferred=rtrack.inferred,
     )
+
+
+def _join_mute_only(t: list[Piece]) -> list[Piece]:
+    """Join pieces split only where the layout's mute changes.
+
+    When the cut's mute is kept, a split there would be a through-edit for
+    nothing. Pieces join only where the layout runs on unbroken, so the pan
+    taken from it stays continuous.
+    """
+    out = [t[0]]
+    for p in t[1:]:
+        q = out[-1]
+        a, b = q.seg.mapping, p.seg.mapping
+        same = (a.selected, a.alternates) == (b.selected, b.alternates)
+        if same and p.ref_record == q.ref_record + q.length:
+            out[-1] = replace(q, length=q.length + p.length)
+        else:
+            out.append(p)
+    return out
 
 
 def _unsplit_if_needed(t: list[Piece], it: CutItem, items) -> list[Piece] | str:
@@ -360,26 +410,18 @@ def _join(*notes: str) -> str:
     return "; ".join(n for n in notes if n)
 
 
-def _choices(m: Mapping, editorial: bool) -> tuple[int, ...]:
-    """Channels a corrected event may play: any camera of the group for picture."""
-    return (m.selected, *m.alternates) if editorial else (m.selected,)
-
-
-def _other_channel(ref: Reference, it: CutItem, p: Piece, editorial: bool) -> str:
-    group = group_name(ref, p.group)
-    if editorial:
-        return (
-            f"{it.label}: same picture as channel {p.channel} of {group}, which the "
-            "layout's group clip has no angle for: left as is"
-        )
+def _no_angle(ref: Reference, it: CutItem, p: Piece) -> str:
     return (
-        f"{it.label}: material is channel {p.channel} of {group}, "
-        f"but this track plays channel {p.seg.mapping.selected}: left as is"
+        f"{it.label}: same picture as channel {p.channel} of {group_name(ref, p.group)}, "
+        "which the layout's group clip has no angle for: left as is"
     )
 
 
-def _repaired(it: CutItem, p: Piece, direct: bool, editorial: bool = False) -> OutItem:
+def _repaired(
+    it: CutItem, p: Piece, direct: bool, editorial: bool = False, keep_mute: bool = False
+) -> OutItem:
     m = p.seg.mapping
+    muted = it.muted if keep_mute else m.muted
     kw = dict(
         record_start=it.record_start + p.offset,
         length=p.length,
@@ -387,23 +429,29 @@ def _repaired(it: CutItem, p: Piece, direct: bool, editorial: bool = False) -> O
         ref_key=p.seg.key,
         group=p.group,
         src_start=p.src_start,
-        channel=p.channel if editorial else m.selected,
-        muted=m.muted,
+        # What the cut played stays, from the multigroup now; a multigroup
+        # event on the wrong channel plays the layout's.
+        channel=m.selected if direct else p.channel,
+        muted=muted,
         ref_record=p.ref_record,
     )
     if not direct:
         what = "picture" if editorial else "material"
-        camera = ""
-        if editorial and p.channel != m.selected:
-            camera = f"; on the same camera (channel {p.channel}; the layout has {m.selected})"
-        note = f"was {it.label}, same {what}; now from the multigroup{camera} ({p.note})"
+        same = ""
+        if p.channel != m.selected:
+            same = (
+                f"; on the same camera (channel {p.channel}; the layout has {m.selected})"
+                if editorial
+                else f"; on the same channel ({p.channel}; the layout plays {m.selected} here)"
+            )
+        note = f"was {it.label}, same {what}; now from the multigroup{same} ({p.note})"
         return OutItem(Status.CORRECTED, note=note, **kw)
     changes = []
     if m.selected != it.selected:
         was = f"was playing channel {it.selected}"
         changes.append(f"{was}, the layout plays channel {m.selected} here")
-    if m.muted != it.muted:
-        changes.append("muted, as in the layout" if m.muted else "unmuted, as in the layout")
+    if muted != it.muted:
+        changes.append("muted, as in the layout" if muted else "unmuted, as in the layout")
     status = Status.CORRECTED if changes else Status.KEPT
     return OutItem(status, note=_join(*changes, p.note), **kw)
 
@@ -447,7 +495,7 @@ def build(ref: Reference, rtrack: RefTrack, pin: CutTrack, sync: SyncIndex = ())
                         note=p.note,
                     )
                 )
-        elif it.kind is Kind.OTHER and t == NOT_GROUP:
+        elif t in LEFT_ALONE:
             out.append(
                 OutItem(Status.FILLER, it.record_start, it.length, note=f"pin has {it.label}")
             )
@@ -499,12 +547,14 @@ def _replace(i: OutItem, **kw) -> OutItem:
 def _as_is(ref: Reference, ctrack: CutTrack, why: str) -> tuple[OutItem, ...]:
     out = []
     for it in ctrack.items:
-        base = dict(record_start=it.record_start, length=it.length, cut_index=it.index)
+        base = dict(
+            record_start=it.record_start, length=it.length, cut_index=it.index, muted=it.muted
+        )
         if it.kind is Kind.FILLER:
             out.append(OutItem(Status.FILLER, **base))
         elif it.kind is Kind.TRANSITION:
             out.append(OutItem(Status.TRANSITION, **base))
-        elif it.kind is Kind.GROUP or locate_material(ref, it):
+        elif (it.kind is Kind.GROUP and it.group in ref.groups) or locate_material(ref, it):
             out.append(OutItem(Status.FLAGGED, note=f"{it.label}: multigroup audio {why}", **base))
         else:
             out.append(OutItem(Status.KEPT_OTHER, note=it.label, **base))
@@ -520,6 +570,43 @@ def keep(ref: Reference, rtrack: RefTrack, ctrack: CutTrack) -> OutTrack:
     """A layout track without multigroup audio: the cut's track of that name."""
     items = _as_is(ref, ctrack, "on a track the layout has no multigroup audio on")
     return OutTrack(rtrack.name, Mode.KEEP, ctrack.index, rtrack.index, items, ctrack.length)
+
+
+def infer_track(ref: Reference, rtrack: RefTrack, ctrack: CutTrack) -> RefTrack | None:
+    """A layout track without multigroup audio, as the cut's track `ctrack` plays it.
+
+    A master layout can leave a track empty that the cut fills with group
+    audio, a mix say. Then the track plays, in each group, the channel that
+    most of the cut's events there are on (None when it plays no group
+    audio). Its segments are the layout's own group clips (those of its first
+    track with the group), set to play that channel.
+    """
+    votes: dict[str, Counter] = {}
+    for it in ctrack.items:
+        if it.kind is Kind.GROUP and it.group in ref.groups:
+            hits = {(it.group, it.selected)}
+        elif it.kind in (Kind.GROUP, Kind.OTHER):
+            hits = {(g, ch) for g, ch, _ in locate_material(ref, it)}
+        else:
+            continue
+        for g, ch in hits:
+            votes.setdefault(g, Counter())[ch] += 1
+    segments = []
+    for g, counts in sorted(votes.items()):
+        (ch, n), *rest = counts.most_common()
+        if rest and rest[0][1] == n:
+            continue  # no one channel: the events there are flagged
+        template = next((t for t in ref.tracks if any(s.group == g for s in t.segments)), None)
+        if template is None:
+            continue
+        for s in template.segments:
+            if s.group == g:
+                others = {s.mapping.selected, *s.mapping.alternates} - {ch}
+                segments.append(replace(s, mapping=Mapping(ch, tuple(sorted(others)))))
+    if not segments:
+        return None
+    segments.sort(key=lambda s: (s.record_start, s.group))
+    return RefTrack(rtrack.index, rtrack.name, tuple(segments), inferred=True)
 
 
 def pair_by_name(ref: Reference, cut: Cut, used: set[int]) -> dict[int, int]:
@@ -539,7 +626,7 @@ def pair_by_name(ref: Reference, cut: Cut, used: set[int]) -> dict[int, int]:
     return pairs
 
 
-def plan(ref: Reference, cut: Cut, pin: int | None = None) -> Plan:
+def plan(ref: Reference, cut: Cut, pin: int | None = None, mutes: Mutes = Mutes.CUT) -> Plan:
     if not ref.tracks:
         raise MatchError("the reference has no audio tracks")
     if not any(t.segments for t in ref.tracks):
@@ -553,11 +640,16 @@ def plan(ref: Reference, cut: Cut, pin: int | None = None) -> Plan:
     warnings = []
     for r in ref.tracks:
         if r.index in pairs:
-            tracks.append(repair(ref, r, cut.tracks[pairs[r.index]], sync))
+            tracks.append(repair(ref, r, cut.tracks[pairs[r.index]], sync, mutes=mutes))
         elif r.segments:
             tracks.append(build(ref, r, pin_track, sync))
         elif r.index in named:
-            tracks.append(keep(ref, r, cut.tracks[named[r.index]]))
+            ctrack = cut.tracks[named[r.index]]
+            inferred = infer_track(ref, r, ctrack)
+            if inferred is None:
+                tracks.append(keep(ref, r, ctrack))
+            else:
+                tracks.append(repair(ref, inferred, ctrack, sync, mutes=mutes))
         else:
             filler = OutItem(Status.FILLER, 0, pin_track.length)
             tracks.append(OutTrack(r.name, Mode.KEEP, None, r.index, (filler,), pin_track.length))
@@ -571,7 +663,7 @@ def plan(ref: Reference, cut: Cut, pin: int | None = None) -> Plan:
         for c in cut.picture:
             same = ref.picture[c.index] if c.index < len(ref.picture) else None
             r = same if same is not None and same.segments else playing[0]
-            picture.append(repair(ref, r, c, sync, editorial=True))
+            picture.append(repair(ref, r, c, sync, editorial=True, mutes=mutes))
     used = set(pairs.values()) | set(named.values())
     dropped = []
     for c in cut.tracks:
@@ -588,4 +680,6 @@ def plan(ref: Reference, cut: Cut, pin: int | None = None) -> Plan:
         )
     if cut.picture and not ref.picture:
         warnings.append("the reference has no picture track: picture left as it is")
-    return Plan(tuple(tracks), pin_index, tuple(dropped), tuple(warnings), tuple(picture))
+    return Plan(
+        tuple(tracks), pin_index, tuple(dropped), tuple(warnings), tuple(picture), mutes=mutes
+    )

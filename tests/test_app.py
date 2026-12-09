@@ -107,6 +107,14 @@ def test_ui_end_to_end_in_a_browser(server, pair, tmp_path):
         plan = page.inner_text("#screen-check")
         assert "Track plan" in plan and "A3–A4" in plan and "Built on A1 MIX L" in plan
         assert "1 event will be left as it is" in plan
+        assert "mutes as in the pull" in plan
+        assert "SWITCHED" in plan.upper() and "Not mapped in the master layout" in plan  # BOOM
+        page.select_option("#mutes", "layout")
+        page.wait_for_function(
+            "document.querySelector('#screen-check').innerText"
+            ".includes('Channel, mute and pan as in the master layout')"
+        )
+        assert page.input_value("#mutes") == "layout"
         out = tmp_path / "ui.aaf"
         page.fill("#out", str(out))
         page.click("#conform")
@@ -115,7 +123,7 @@ def test_ui_end_to_end_in_a_browser(server, pair, tmp_path):
         assert "Conformed sequence written and checked" in report
         assert "Group clip conflict" in report
         page.click("button[data-filter='attn']")
-        assert "clip 'ISO_2'" in page.inner_text(".events")
+        assert "clip 'CAM'" in page.inner_text(".events")
         browser.close()
     assert out.exists()
     assert errors == []

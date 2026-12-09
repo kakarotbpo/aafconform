@@ -48,6 +48,7 @@ def _cmd_conform(args: argparse.Namespace) -> int:
             reference_seq=args.reference_seq,
             cut_seq=args.cut_seq,
             force=args.force,
+            mutes=args.mutes,
         )
     except (ConformError, ReadError, WriteError, MatchError) as e:
         sys.stderr.write(f"aafconform: {e}\n")
@@ -105,6 +106,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--pin",
         type=_pin,
         help="cut audio track whose edit points new tracks follow (default: the mix track)",
+    )
+    p.add_argument(
+        "--mutes",
+        choices=["cut", "layout"],
+        default="cut",
+        help="mutes of events the cut has: keep the cut's (default) or as in the layout",
     )
     p.add_argument("--reference-seq", help="reference sequence name, if it has several")
     p.add_argument("--cut-seq", help="cut sequence name, if it has several")

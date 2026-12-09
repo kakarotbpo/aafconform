@@ -49,6 +49,7 @@ const S = {
   preview: null,
   previewError: "",
   pin: "auto",
+  mutes: "cut", // the pull's own mutes, or "layout"
   output: "",
   csv: true,
   json: false,
@@ -227,7 +228,7 @@ async function load(kind, path) {
 
 async function runPreview() {
   busy("Reading both sequences…");
-  const r = await call("preview", S.files.reference.path, S.files.cut.path, S.pin);
+  const r = await call("preview", S.files.reference.path, S.files.cut.path, S.pin, S.mutes);
   busy("");
   S.previewError = r.ok ? "" : r.error;
   S.preview = r.ok ? r.data : null;
@@ -302,12 +303,19 @@ function whatHappens(t, p) {
     return `No multigroup audio in the master layout: the pull's ${t.group.length > 1 ? "tracks" : "track"} of the same name, unchanged.${warn}`;
   }
   const fx = effects ? ` ${plural(effects, "effect")} kept.` : "";
+  // Clips that aren't the master's multigroup material (ADR, graphics, another multigroup).
+  const others = t.other ? ` ${plural(t.other, "other clip")} left as ${t.other === 1 ? "it is" : "they are"}.` : "";
   if (t.kind === "picture") {
     const swapped = ok(t.corrected, plural(t.corrected, "clip") + " used outside the multigroup swapped back in, on the same camera.");
-    return `Kept as cut, every camera angle as chosen.${swapped}${fx}${warn}`;
+    return `Kept as cut, every camera angle as chosen.${swapped}${fx}${others}${warn}`;
   }
   const fixed = ok(t.corrected, plural(t.corrected, "event") + " corrected.");
-  return `Your edits, gain and dissolves kept. Channel, mute and pan as in the master layout.${fixed}${fx}${warn}`;
+  if (t.inferred) {
+    const moved = ok(t.corrected, plural(t.corrected, "event") + " switched to the multigroup.");
+    return `Not mapped in the master layout: each event on the multigroup channel it already plays. Edits, gain, mutes and pan kept.${moved}${fx}${others}${warn}`;
+  }
+  const mapping = p.mutes === "layout" ? "Channel, mute and pan as in the master layout." : "Channel and pan as in the master layout; mutes as in the pull.";
+  return `Your edits, gain and dissolves kept. ${mapping}${fixed}${fx}${others}${warn}`;
 }
 
 // The conformed sequence is named after the file (conform.py), with .aaf added
@@ -339,7 +347,7 @@ function renderCheck() {
     const g = t.group;
     const label = g.length > 1 ? `${g[0].label}–${g[g.length - 1].label}` : t.label;
     const name = g.length > 1 ? g.map((x) => x.name || "–").join(", ") : t.name || (t.kind === "picture" ? "Picture" : "–");
-    const modeLabel = { repair: "Kept", build: "Built", extra: "Carried", keep: t.source ? "As is" : "Empty" }[t.mode];
+    const modeLabel = { repair: t.inferred ? "Switched" : "Kept", build: "Built", extra: "Carried", keep: t.source ? "As is" : "Empty" }[t.mode];
     const events = (x) => x.kept + x.built + x.corrected + x.other + x.flagged;
     // Built tracks share the pin's edits; tracks taken as they are differ.
     const each = g.length > 1 && t.mode === "build";
@@ -390,6 +398,9 @@ function renderCheck() {
           <div style="display:flex;gap:8px"><input id="out" class="in" style="flex:1" value="${esc(S.output)}" spellcheck="false"><button class="btn" type="button" id="change-out">Change…</button></div>
           <div class="seqname">Sequence in Media Composer: <b id="seqname">${esc(sequenceName(S.output))}</b></div></div>
         <div class="field" style="flex:1 1 220px"><label class="lab" for="pin">Edit points for new tracks</label><select id="pin" class="in">${pinOptions}</select></div>
+        <div class="field" style="flex:1 1 200px"><label class="lab" for="mutes">Mutes</label><select id="mutes" class="in">
+          <option value="cut"${S.mutes === "cut" ? " selected" : ""}>As in the pull</option>
+          <option value="layout"${S.mutes === "layout" ? " selected" : ""}>As in the master layout</option></select></div>
         <div class="checks">
           <label class="check"><input type="checkbox" id="csv"${S.csv ? " checked" : ""}>Report CSV</label>
           <label class="check"><input type="checkbox" id="json"${S.json ? " checked" : ""}>Report JSON</label></div>
@@ -422,7 +433,7 @@ async function conform() {
     if (!replace) return;
   }
   busy("Conforming…");
-  const r = await call("conform", S.files.reference.path, S.files.cut.path, output, S.pin, S.csv, S.json, replace);
+  const r = await call("conform", S.files.reference.path, S.files.cut.path, output, S.pin, S.csv, S.json, replace, S.mutes);
   busy("");
   if (!r.ok) {
     S.conformError = r.error;
@@ -660,6 +671,10 @@ function onChange(e) {
   const t = e.target;
   if (t.id === "pin") {
     S.pin = t.value;
+    return runPreview();
+  }
+  if (t.id === "mutes") {
+    S.mutes = t.value;
     return runPreview();
   }
   if (t.id === "csv") S.csv = t.checked;

@@ -170,7 +170,8 @@ AUDIO_GAIN_AUID = "9d2ea894-0968-11d3-8a38-0050040ef7d2"
 AUDIO_DISSOLVE_AUID = "0c3bea41-fc05-11d2-8a29-0050040ef7d2"
 AUDIO_PAN_AUID = "9d2ea893-0968-11d3-8a38-0050040ef7d2"
 PAN_PARAM_AUID = "e4962322-2267-11d3-8a4c-0050040ef7d2"  # Avid's pan position
-CHANNELS = {2: "MIX_L", 3: "MIX_R", 4: "ISO_1", 5: "ISO_2"}
+# 7: a boom the layout leaves unmapped, so its group clips don't list it.
+CHANNELS = {2: "MIX_L", 3: "MIX_R", 4: "ISO_1", 5: "ISO_2", 7: "BOOM"}
 LAYOUT = [  # reference tracks: name, selected channel, alternates, pan
     ("MIX L", 2, (4, 5), 0.0),
     ("MIX R", 3, (), 1.0),
@@ -378,7 +379,11 @@ def _sound_track(f, seq, slot_id, name, components, length, pan=None):
             end -= components[n + 1].length  # one curve: keys stop where the next clip starts
         if value is not None:
             curve.add_keyframe(Fraction(pos, length), value)
-            curve.add_keyframe(Fraction(end - 1, length), value)
+            if end - 1 == pos:  # a 1-frame clip: Avid writes both keys on one frame,
+                points = curve["PointList"]  # which add_keyframe would merge
+                points.append(points[len(points) - 1].copy())
+            else:
+                curve.add_keyframe(Fraction(end - 1, length), value)
         pos += c.length
     wrapper.parameters.append(curve)
     slot.segment = wrapper
@@ -458,8 +463,11 @@ def build_avid_group(reference_path: str, cut_path: str) -> None:
       80-140   MIX_L master clip used directly -> corrected to the group
       140-170  group, but ISO_1 channel       -> corrected to MIX L channel
       170-200  ADR clip, not in the group      -> kept as other material
-      200-220  ISO_2 master clip used directly -> flagged (wrong channel)
-      220-240  filler
+      200-220  ISO_2 master clip used directly -> the group's ISO_2 channel:
+               the editor chose that audio, so it stays, from the multigroup
+      220      1-frame ADR clip                -> kept; its pan is two keys on
+               one frame, as Media Composer exports a 1-frame clip
+      221-240  filler
     Cut A2 'MIX R': group MIX R, then the MIX_R master clip used directly
     (corrected), then filler.
     The first MIX R event is muted, which the layout doesn't: unmuted.
@@ -469,13 +477,20 @@ def build_avid_group(reference_path: str, cut_path: str) -> None:
     The layout mutes ISO 2 from group frame SCENE_2, so a built ISO 2 event
     across it is split there.
     Cut A3: music. Cut A4: empty.
+    The layout's last track, BOOM, is empty. Cut A5 'BOOM' has the BOOM master
+    clip used directly at 0-50, muted with Audio Gain inside the mute (as
+    Media Composer nests them) -> switched to the group's BOOM channel, which
+    the layout's group clips don't list; mute, gain and pan kept.
     Cut V1, with an empty V2 above it (so a NestedScope):
       0-50     group picture                         -> kept
       50-90    Resize over the CAM master clip used directly, frames 200-240
                -> corrected to the group at 200 (not 700: the audio at 50-90
                is the group at 200, so only 200 is in sync); Resize stays,
                and so does the camera: CAM, though the layout plays CAM2
-      90-240   filler
+      90-110   the CAM master clip again, frames 300-320, with no multigroup
+               audio around it: those frames sit at group 300 and 800, and
+               nothing says which -> flagged
+      110-240  filler
     """
     from aaf2.mobid import MobID
 
@@ -500,6 +515,8 @@ def build_avid_group(reference_path: str, cut_path: str) -> None:
                 comps = [_group_selector(f, inner, sel, alts, 0, GROUP_LEN)]
             values = [value] * len(comps)
             _sound_track(f, seq, 2 + n, name, comps, GROUP_LEN, pan=(pan, values))
+        empty = [f.create.Filler(media_kind="sound", length=GROUP_LEN)]
+        _sound_track(f, seq, 2 + len(LAYOUT), "BOOM", empty, GROUP_LEN)
 
     with aaf2.open(cut_path, "w") as f:
         masters, inner = _library(f, ids, group_id, grp_id)
@@ -518,10 +535,12 @@ def build_avid_group(reference_path: str, cut_path: str) -> None:
         rseq.components.append(direct)
         rseq.length = 40
         resized.segments.append(rseq)
+        lone = _spatial(f, spatial, _clip(f, masters["CAM"], 1, 300, 20, "picture"), 20)
         v1 = [
             _picture_selector(f, spatial, inner, 100, 50, 1, (PICTURE[0],)),
             resized,
-            f.create.Filler(media_kind="picture", length=150),
+            lone,
+            f.create.Filler(media_kind="picture", length=130),
         ]
         _picture_track(f, seq, v1, length, empty_above=1)
 
@@ -539,8 +558,9 @@ def build_avid_group(reference_path: str, cut_path: str) -> None:
         a1.append(_group_selector(f, inner, 4, (2, 5), 400, 30))
         a1.append(_clip(f, masters["ADR"], 1, 10, 30, "sound"))
         a1.append(_clip(f, masters["ISO_2"], 1, 500, 20, "sound"))
-        a1.append(f.create.Filler(media_kind="sound", length=20))
-        centre = [0.5, 0.5, None, 0.5, 0.5, ADR_PAN, 0.5, None]
+        a1.append(_clip(f, masters["ADR"], 1, 40, 1, "sound"))
+        a1.append(f.create.Filler(media_kind="sound", length=19))
+        centre = [0.5, 0.5, None, 0.5, 0.5, ADR_PAN, 0.5, ADR_PAN, None]
         _sound_track(f, seq, 2, "MIX L", a1, length, pan=(pan, centre))
 
         a2 = [
@@ -551,3 +571,7 @@ def build_avid_group(reference_path: str, cut_path: str) -> None:
         _sound_track(f, seq, 3, "MIX R", a2, length, pan=(pan, [0.5, 0.5, None]))
         _sound_track(f, seq, 4, "", [_clip(f, masters["MUSIC"], 1, 0, length, "sound")], length)
         _sound_track(f, seq, 5, "", [f.create.Filler(media_kind="sound", length=length)], length)
+        boom = f.create.OperationGroup(gain, length=50, media_kind="sound")
+        boom.segments.append(_clip(f, masters["BOOM"], 1, 100, 50, "sound"))
+        a5 = [_muted(f, boom), f.create.Filler(media_kind="sound", length=length - 50)]
+        _sound_track(f, seq, 6, "BOOM", a5, length, pan=(pan, [0.5, None]))

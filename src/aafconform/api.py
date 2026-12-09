@@ -20,7 +20,7 @@ from .conform import conform as _conform
 from .conform import preview as _preview
 from .inspect_aaf import DumpOptions, dump_json
 from .match import MatchError
-from .model import Kind
+from .model import Kind, Mutes
 
 
 class ApiError(Exception):
@@ -128,6 +128,7 @@ def _result(r: Result, output: str | None) -> dict:
         "output": output,
         "timecode": {"fps": r.fps, "drop": r.drop, "start": r.tc_start},
         "pin": r.cut.tracks[r.plan.pin].label,
+        "mutes": r.plan.mutes.value,
         "tracks": tracks,
         "dropped": [r.cut.tracks[i].label for i in r.plan.dropped],
         "warnings": list(r.plan.warnings),
@@ -140,15 +141,27 @@ def _result(r: Result, output: str | None) -> dict:
     }
 
 
+def _mutes(value) -> Mutes:
+    try:
+        return Mutes(value or Mutes.CUT)
+    except ValueError:
+        raise ApiError(f"mutes must be 'cut' or 'layout', not {value!r}") from None
+
+
 def preview(
     reference: str | Path,
     cut: str | Path,
     pin: int | None = None,
     reference_seq: str | None = None,
     cut_seq: str | None = None,
+    mutes: str = "cut",
 ) -> dict:
-    """What a conform would do, without writing anything."""
-    r = _guard(_preview, Path(reference), Path(cut), pin, reference_seq, cut_seq)
+    """What a conform would do, without writing anything.
+
+    `mutes`: "cut" keeps the cut's mutes on the events it has, "layout"
+    mutes them as in the master layout.
+    """
+    r = _guard(_preview, Path(reference), Path(cut), pin, reference_seq, cut_seq, _mutes(mutes))
     return _result(r, None)
 
 
@@ -162,6 +175,7 @@ def conform(
     force: bool = False,
     csv_path: str | Path | None = None,
     json_path: str | Path | None = None,
+    mutes: str = "cut",
 ) -> dict:
     """Write the conformed AAF (and optional CSV/JSON reports). Inputs are never modified."""
     out = Path(output) if output else Path(default_output(cut))
@@ -174,6 +188,7 @@ def conform(
         reference_seq=reference_seq,
         cut_seq=cut_seq,
         force=force,
+        mutes=_mutes(mutes),
     )
     result = _result(r, str(out))
     rows = report.rows(r.plan, r.reference, r.tc_start, r.fps, r.drop)

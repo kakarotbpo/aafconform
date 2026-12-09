@@ -60,6 +60,9 @@ class RefTrack:
     index: int  # 0-based position among the sequence's sound tracks
     name: str
     segments: tuple[RefSegment, ...]
+    # The layout leaves this track empty; its segments are the group channels
+    # the cut's track of the same name plays (see match.infer_track).
+    inferred: bool = False
 
 
 @dataclass(frozen=True)
@@ -151,6 +154,13 @@ class Status(str, Enum):
     FLAGGED = "flagged"  # needs a human: see note
 
 
+class Mutes(str, Enum):
+    """Where the mute of an event the cut already has comes from."""
+
+    CUT = "cut"  # the cut's own: the layout sets channel and pan
+    LAYOUT = "layout"  # as in the master layout
+
+
 class Mode(str, Enum):
     REPAIR = "repair"  # the cut already has this track: keep it, fix bad events
     BUILD = "build"  # the cut lacks this track: build it on the pin's edits
@@ -185,6 +195,7 @@ class OutTrack:
     items: tuple[OutItem, ...]
     length: int
     kind: str = "sound"  # or "picture"
+    inferred: bool = False  # a layout track without multigroup audio, see RefTrack
 
 
 @dataclass(frozen=True)
@@ -194,6 +205,7 @@ class Plan:
     dropped: tuple[int, ...]  # empty cut tracks left out of the output
     warnings: tuple[str, ...] = ()
     picture: tuple[OutTrack, ...] = ()  # one per cut picture track, in order
+    mutes: Mutes = Mutes.CUT
 
     @property
     def flagged(self) -> list[tuple[OutTrack, OutItem]]:

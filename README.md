@@ -17,16 +17,25 @@ edit points. The inputs are never modified.
 - Audio tracks the cut already has (for example MIX L and MIX R) keep the
   editor's edits, gain, dissolves and any non-group material such as ADR. Each
   multigroup event plays what the master layout plays at that point: its
-  channel, whether the clip is muted (layouts mute the isos of contributors who
-  aren't in a scene) and its pan. Material cut in from outside the multigroup
-  is swapped in only when the same material is found in the master layout.
+  channel and its pan. Material cut in from outside the multigroup (linked
+  audio, say) is swapped for the multigroup only when the same material is
+  found in the master layout's multigroups, on the channel it plays (the editor
+  chose that audio, even where the layout plays another channel on the track).
+  Group clips from a multigroup the master doesn't use are left as they are.
+- Mutes: by default every event keeps the pull's own mute. With "As in the
+  master layout" (`--mutes layout`) events are muted as the layout mutes them
+  (layouts can mute the isos of contributors who aren't in a scene).
 - Tracks the cut lacks are built on the cut's mix track edit points, so split
   edits (L and J cuts) stay split. Audio dissolves are copied, gain is not.
-- Where the master layout changes inside an event (a new scene, so other
-  mutes), the event is split there.
+  Their mutes and pan are the master layout's.
+- Where the master layout's channel changes inside an event (a new scene), the
+  event is split there; with the layout's mutes, also where its mute changes.
 - Layout tracks with no multigroup audio (music, SFX, effects such as D-Verb)
-  are the cut's track of the same name, unchanged. Cut tracks the layout
-  doesn't have are kept after the layout's tracks. Empty tracks are dropped.
+  are the cut's track of the same name, unchanged. If that track plays
+  multigroup audio (a mix the layout leaves empty, say), its events are
+  switched to the multigroup on the channel they play, keeping their edits,
+  gain, mutes and pan. Cut tracks the layout doesn't have are kept after the
+  layout's tracks. Empty tracks are dropped.
 - Picture is checked too. Multigroup events are kept whatever camera angle they
   play (that's an editing choice). Footage cut in outside the multigroup, such
   as a camera master clip, is swapped for the multigroup on the same camera when
@@ -35,8 +44,8 @@ edit points. The inputs are never modified.
 - When the same footage sits in more than one place in the multigroup, the place
   in sync with the cut's multigroup audio at that point is used. If none is, the
   event is flagged.
-- Anything that can't be conformed safely (speed changes, material that belongs to
-  a different channel, ambiguous matches) is flagged in the report, never guessed.
+- Anything that can't be conformed safely (speed changes, ambiguous matches) is
+  flagged in the report, never guessed.
 
 ## Status
 
@@ -44,7 +53,8 @@ Early development. `inspect` and `conform` work against the sample exports from
 Media Composer 25.12, and conformed AAFs have been imported back into Media
 Composer successfully. A production scene (48 audio tracks, ten video tracks,
 per-scene mutes) conforms to the same result as the editor's own manual
-conform; not yet tried on a full episode.
+conform, and a full 48-minute cut pulled to linked audio (about 2,800 events)
+conforms in under two minutes.
 
 ## Desktop app (Windows)
 
@@ -78,6 +88,7 @@ python3 -m venv .venv
 aafconform conform "MASTER LAYOUT.aaf" "EDIT.aaf"                 # writes "EDIT CONFORMED.aaf"
 aafconform conform layout.aaf edit.aaf -o fixed.aaf --csv report.csv --json report.json
 aafconform conform layout.aaf edit.aaf --pin A2                   # take edits from A2
+aafconform conform layout.aaf edit.aaf --mutes layout             # mute as the layout does
 ```
 
 The new sequence is named after the output file (by default the cut's name with

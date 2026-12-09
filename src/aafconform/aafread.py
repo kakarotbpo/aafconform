@@ -140,7 +140,9 @@ def keyframed(comp) -> bool:
     """Whether an effect wrapped around the clip has keyframes (VaryingValue)."""
     while True:
         kind = cls(comp)
-        if kind == "OperationGroup":
+        if muted_clip(comp) is not None:
+            comp = muted_clip(comp)
+        elif kind == "OperationGroup":
             op = comp.operation
             if op is None or op.name not in CLIP_WRAPPERS:
                 if any(cls(p) == "VaryingValue" for p in comp.parameters):
@@ -156,12 +158,20 @@ def keyframed(comp) -> bool:
 
 
 def unwrap(comp):
-    """Strip effect wrappers. Returns (inner, effect names, timing_change)."""
+    """Strip effect wrappers. Returns (inner, effect names, timing_change, muted).
+
+    Avid's clip mute (see muted_clip) is a wrapper too. Media Composer puts it
+    outside the clip's effects (mute, then Audio Gain, then the clip).
+    """
     effects = []
     timing = False
+    muted = False
     while True:
         kind = cls(comp)
-        if kind == "OperationGroup":
+        if muted_clip(comp) is not None:
+            muted = True
+            comp = muted_clip(comp)
+        elif kind == "OperationGroup":
             op = comp.operation
             name = op.name if op is not None else "unknown effect"
             if name not in CLIP_WRAPPERS:
@@ -170,14 +180,14 @@ def unwrap(comp):
                 timing = True
             inputs = list(comp.segments)
             if len(inputs) != 1:
-                return comp, tuple(effects), True
+                return comp, tuple(effects), True, muted
             if inputs[0].length != comp.length:
                 timing = True
             comp = inputs[0]
         elif kind == "Sequence" and len(comp.components) == 1:
             comp = comp.components[0]
         else:
-            return comp, tuple(effects), timing
+            return comp, tuple(effects), timing, muted
 
 
 def track_sequence(slot):
@@ -323,15 +333,13 @@ def _item(index, comp, start, rate, names) -> CutItem:
         )
     if kind in ("Filler", "ScopeReference"):  # nothing, or the video track below
         return CutItem(index, Kind.FILLER, start, comp.length)
-    inner, effects, timing = unwrap(comp)
-    common = dict(effects=effects, timing_change=timing, keyframed=keyframed(comp))
+    inner, effects, timing, muted = unwrap(comp)
+    common = dict(effects=effects, timing_change=timing, keyframed=keyframed(comp), muted=muted)
     if cls(inner) == "Selector":
         info = selector_info(inner)
         if info is not None:
             group, src, mapping = info
-            live = muted_clip(inner)
-            live = inner if live is None else live
-            mat = resolve_material(selector_clip(live["Selected"].value), 0, rate)
+            mat = resolve_material(selector_clip(inner["Selected"].value), 0, rate)
             return CutItem(
                 index,
                 Kind.GROUP,
@@ -341,13 +349,10 @@ def _item(index, comp, start, rate, names) -> CutItem:
                 group=group,
                 src_start=src,
                 selected=mapping.selected,
-                muted=mapping.muted,
                 material=mat,
                 **common,
             )
-        muted = muted_clip(inner)
-        common["muted"] = muted is not None
-        inner, _, _ = unwrap(muted if muted is not None else inner["Selected"].value)
+        inner = unwrap(inner["Selected"].value)[0]
     if cls(inner) == "SourceClip":
         mob = _clip_target(inner)
         name = mob.name if mob is not None else "end of chain"
@@ -413,7 +418,10 @@ def _channel_ranges(f, groups, channels, rate) -> list[GroupChannelRange]:
         if mob is None:
             continue
         for slot in mob.slots:
-            if slot.slot_id not in channels.get(group, ()):
+            # Every sound channel, also those no layout track plays (a mix the
+            # layout leaves empty); picture only where the layout's clips have it.
+            sound = (slot.segment.media_kind or "").lower() == "sound"
+            if not sound and slot.slot_id not in channels.get(group, ()):
                 continue
             seg = slot.segment
             items = components(seg) if cls(seg) == "Sequence" else [(0, seg, 0)]
@@ -457,15 +465,16 @@ def _ref_tracks(tracks_in, selectors, channels) -> tuple[RefTrack, ...]:
         for _, c, start in items:
             if cls(c) in ("Transition", "Filler"):
                 continue
-            inner, _, timing = unwrap(c)
+            inner, _, timing, muted = unwrap(c)
             if timing or cls(inner) != "Selector":
                 continue
             info = selector_info(inner)
             if info is None:
                 continue
             group, src, mapping = info
+            mapping = Mapping(mapping.selected, mapping.alternates, muted)
             key = len(selectors)
-            selectors[key] = inner
+            selectors[key] = inner  # the group clip itself: the writer mutes per event
             segs.append(RefSegment(key, start, c.length, group, src, mapping))
             channels.setdefault(group, set()).update((mapping.selected, *mapping.alternates))
         tracks.append(RefTrack(n, name or "", tuple(segs)))

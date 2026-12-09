@@ -11,7 +11,7 @@ from pathlib import Path
 import aaf2
 
 from . import aafread, aafwrite, match
-from .model import Cut, Kind, Mode, Plan, Reference, Status
+from .model import Cut, Kind, Mode, Mutes, Plan, Reference, Status
 
 
 class ConformError(Exception):
@@ -31,7 +31,7 @@ class Result:
     drop: bool
 
 
-def _plan(rf, f, pin, reference_seq, cut_seq):
+def _plan(rf, f, pin, reference_seq, cut_seq, mutes=Mutes.CUT):
     """Read both open files and plan. Returns (Result without output, selectors, comp, rcomp)."""
     rcomp = aafread.pick_sequence(rf, reference_seq)
     comp = aafread.pick_sequence(f, cut_seq)
@@ -42,7 +42,7 @@ def _plan(rf, f, pin, reference_seq, cut_seq):
         )
     ref, selectors = aafread.read_reference(rf, rcomp)
     cut_model = aafread.read_cut(comp)
-    plan = match.plan(ref, cut_model, pin)
+    plan = match.plan(ref, cut_model, pin, Mutes(mutes))
     tc_start, fps, drop = aafread.timecode_start(comp)
     result = Result(plan, ref, cut_model, rcomp.name, comp.name, "", tc_start, fps, drop)
     return result, selectors, comp, rcomp
@@ -54,6 +54,7 @@ def preview(
     pin: int | None = None,
     reference_seq: str | None = None,
     cut_seq: str | None = None,
+    mutes: Mutes | str = Mutes.CUT,
 ) -> Result:
     """What a conform would do, without writing anything."""
     reference, cut = Path(reference), Path(cut)
@@ -61,7 +62,7 @@ def preview(
         if not p.is_file():
             raise ConformError(f"not found: {p}")
     with aaf2.open(str(reference), "r") as rf, aaf2.open(str(cut), "r") as f:
-        result, *_ = _plan(rf, f, pin, reference_seq, cut_seq)
+        result, *_ = _plan(rf, f, pin, reference_seq, cut_seq, mutes)
     return result
 
 
@@ -84,6 +85,7 @@ def conform(
     reference_seq: str | None = None,
     cut_seq: str | None = None,
     force: bool = False,
+    mutes: Mutes | str = Mutes.CUT,
 ) -> Result:
     reference, cut, output = Path(reference), Path(cut), Path(output)
     _check_paths(reference, cut, output, force)
@@ -91,7 +93,7 @@ def conform(
     shutil.copyfile(cut, partial)
     try:
         with aaf2.open(str(reference), "r") as rf, aaf2.open(str(partial), "rw") as f:
-            result, selectors, comp, rcomp = _plan(rf, f, pin, reference_seq, cut_seq)
+            result, selectors, comp, rcomp = _plan(rf, f, pin, reference_seq, cut_seq, mutes)
             # Media Composer shows the sequence's own name, not the file's:
             # name it after the file so the bin matches what the editor chose.
             new = aafwrite.write(f, comp, result.plan, rcomp, selectors, output.stem)
@@ -147,7 +149,8 @@ def _verify_structure(comp) -> None:
                 if aafread.cls(param) != "VaryingValue":
                     continue
                 times = [Fraction(pt["Time"].value) for pt in param["PointList"].value]
-                if any(not 0 <= t < 1 for t in times) or times != sorted(set(times)):
+                # a 1-frame clip has two keys at the same time, as Avid writes it
+                if any(not 0 <= t < 1 for t in times) or times != sorted(times):
                     raise ConformError(
                         f"verification failed: track '{slot.name}' has keyframes out of order"
                     )

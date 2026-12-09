@@ -65,8 +65,8 @@ class Bridge:
 
     # -- conform -------------------------------------------------------------
 
-    def preview(self, reference: str, cut: str, pin=None) -> dict:
-        return _call(api.preview, reference, cut, pin=_pin(pin))
+    def preview(self, reference: str, cut: str, pin=None, mutes="cut") -> dict:
+        return _call(api.preview, reference, cut, pin=_pin(pin), mutes=mutes)
 
     def conform(
         self,
@@ -77,6 +77,7 @@ class Bridge:
         csv: bool = True,
         json: bool = False,
         replace: bool = False,
+        mutes="cut",
     ) -> dict:
         out = Path(output)
         if out.suffix.lower() != ".aaf":  # "EP101 v1.2" is a name, not a .2 file
@@ -91,6 +92,7 @@ class Bridge:
             force=bool(replace),
             csv_path=f"{stem} report.csv" if csv else None,
             json_path=f"{stem} report.json" if json else None,
+            mutes=mutes,
         )
 
     # -- desktop -------------------------------------------------------------

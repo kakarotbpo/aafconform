@@ -8,7 +8,7 @@ from collections import Counter
 from dataclasses import dataclass
 
 from .match import group_name
-from .model import Cut, Mode, Plan, Reference, Status
+from .model import Cut, Mode, Mutes, Plan, Reference, Status
 
 
 def timecode(frame: int, fps: int, drop: bool = False) -> str:
@@ -93,6 +93,7 @@ def track_summary(label: str, cut: Cut, t) -> dict:
         "name": t.name,
         "kind": t.kind,
         "mode": t.mode.value,
+        "inferred": t.inferred,
         "source": src,
         "kept": counts[Status.KEPT],
         "built": counts[Status.BUILT],
@@ -123,7 +124,7 @@ def _track_line(label: str, cut: Cut, t) -> str:
         parts.append(f"{sm['dissolves']} dissolve{'s' if sm['dissolves'] > 1 else ''}")
     src = sm["source"]
     how = {
-        Mode.REPAIR: f"kept from cut {src}",
+        Mode.REPAIR: f"{'switched' if t.inferred else 'kept'} from cut {src}",
         Mode.BUILD: f"built on {src} edits",
         Mode.EXTRA: f"carried over from cut {src}",
         Mode.KEEP: f"as cut {src}" if src else "empty: not in the cut",
@@ -151,6 +152,8 @@ def text(plan: Plan, ref: Reference, cut: Cut, tc_start: int, fps: int, drop: bo
     lines = []
     pin = cut.tracks[plan.pin]
     lines.append(f"Edit points for new tracks taken from cut {pin.label}.")
+    mutes = "the cut's" if plan.mutes is Mutes.CUT else "as in the master layout"
+    lines.append(f"Mutes of the cut's events: {mutes}.")
     lines.append("")
     lines.append("Output tracks:")
     for label, t in labelled(plan):

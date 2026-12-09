@@ -33,6 +33,7 @@ def test_describe_cut(files):
         ("A2", "MIX R", False),
         ("A3", "", False),
         ("A4", "", True),
+        ("A5", "BOOM", False),
     ]
     assert seq["sound"][0]["effects"] == ["Audio Pan"]
     assert seq["groups"] == ["SCENE_1.Grp.01"]
@@ -52,18 +53,29 @@ def test_preview_writes_nothing(files):
         ("A2", "repair"),
         ("A3", "build"),
         ("A4", "build"),
-        ("A5", "extra"),
+        ("A5", "repair"),  # BOOM: empty in the layout, the cut's boom switched to the group
+        ("A6", "extra"),
     ]
     assert r["dropped"] == ["A4"]
+    assert r["mutes"] == "cut"
     assert r["totals"] == {
-        "kept": 3,
+        "kept": 4,  # MIX R's first event among them, muted as cut
         "built": 11,  # ISO 2's event across the scene change is two
-        "corrected": 5,  # MIX R's first event unmuted among them
-        "other": 2,
+        "corrected": 6,
+        "other": 3,  # music, ADR and a 1-frame ADR clip
         "flagged": 1,
-        "effects": 2,  # Resize on V1, Audio Gain on MIX L (pan is track-level)
+        "effects": 3,  # Resize on V1, Audio Gain on MIX L and BOOM (pan is track-level)
     }
     assert {e["status"] for e in r["events"]} >= {"kept", "built", "corrected", "flagged"}
+
+
+def test_preview_with_the_layouts_mutes(files):
+    ref, cut = files
+    r = api.preview(ref, cut, mutes="layout")
+    assert r["mutes"] == "layout"
+    assert (r["totals"]["kept"], r["totals"]["corrected"]) == (3, 7)
+    with pytest.raises(api.ApiError, match="mutes"):
+        api.preview(ref, cut, mutes="sometimes")
 
 
 def test_conform_default_output_and_reports(files, tmp_path):
